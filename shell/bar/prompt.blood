@@ -1,0 +1,123 @@
+/// Asks for the password when a program needs administrator rights: the shell is the polkit agent of
+/// this session. The password goes from the field to polkit's own helper and nowhere else.
+namespace bar
+
+@derive(Eq)
+enum Say {
+    Begin
+    Add { text: str }
+    Erase
+    Clear
+    Enter
+    Cancel
+    Nothing
+}
+
+const SECRET_LONGEST: u64 = 512
+
+struct Prompt { look: Look, message: str, user: str, label: str, secret: str, seen: bool, ready: bool, waiting: bool, failed: bool, note: str, send: bool, cancel: bool, begun: bool, wrong: u64 }
+
+fn Prompt.press(mut p: Prompt, msg: Say) {
+    match msg {
+        .Begin => p.begun = true
+        .Add { text } => {
+            if p.waiting || p.secret.len() + text.len() > SECRET_LONGEST { return }
+            for c in text.chars() { if c >= ' ' && c != 127 { std.text.push_char(mut p.secret, c) } }
+            p.failed = false
+        }
+        .Erase => p.secret = without_last(p.secret)
+        .Clear => p.secret = ""
+        .Enter => { if p.ready && !p.waiting && !p.secret.is_empty() { p.send = true } }
+        .Cancel => { p.secret = ""; p.cancel = true }
+        .Nothing => ()
+    }
+}
+
+fn prompt_id() -> ui.Id { ui.key("all").child("place").child("panel").child("password") }
+
+fn prompt_key(p: Prompt, key: str, label: str, strong: bool, move msg: Say, mut v: ui.View<Say>) {
+    let l = p.look
+    let style = v.style(if strong { ui.Style { bg: .Some(l.primary), radius: ROUND, pressed_opacity: .Some(0.6), hover_bg: .Some(l.primary.with_alpha(0.9)) } } else { ui.Style { bg: .Some(l.text.with_alpha(HOVER)), radius: ROUND, pressed_opacity: .Some(0.6), hover_bg: .Some(l.text.with_alpha(PICKED)) } })
+    let words = v.style(ui.Style { color: .Some(if strong { l.ink } else { l.text }), font: text_font(), text_align: .Some(.Center) })
+    v.row(key, ui.Box { w: .Fixed(96.0), h: .Fixed(CONTROL), align: .Center, justify: .Center, style: style }) { mut v =>
+        v.on_click(move msg)
+        v.text_box("text", label, .Fill, .Fixed(20.0), words)
+    }
+}
+
+fn draw_prompt(p: Prompt, mut v: ui.View<Say>) {
+    let no = ui.Mods {}
+    v.key(ui.KeyIn.F { n: 24 }, no, .Begin)
+    v.key(.Enter, no, .Enter)
+    v.key(.Escape, no, .Cancel)
+    v.key(.Backspace, no, .Erase)
+    v.key(.Backspace, ui.Mods { ctrl: true }, .Clear)
+    v.key(.Space, no, .Add { text: " " })
+
+    let l = p.look
+    let open = v.spring("open", if p.begun { 1.0 } else { 0.0 }, ui.motion.POP)
+    let shade = v.style(ui.Style { bg: .Some(rgb(0x000000).with_alpha(0.45 * std.num.clamp(open, 0.0, 1.0))) })
+    let panel = v.style(dialog_plate(l, open, 0.5))
+    let head = v.style(ui.Style { color: .Some(l.text), font: ui.Font { size_pt: BAR_PT, face: TEXT_FACE, explicit_face: true }, text_align: .Some(.Left) })
+    let quiet = small_style(mut v, l.muted, false)
+    let wrong = small_style(mut v, l.error, false)
+    let typed = words_style(mut v, l.text)
+    let field = v.style(ui.Style { bg: .Some(l.text.with_alpha(HOVER)), radius: ROUND, border: .Some(if p.failed { l.error } else { l.text.with_alpha(STRONG) }), border_w: LINE })
+    let caret = v.style(ui.Style { bg: .Some(l.primary), radius: 1.0 })
+    v.stack("all", ui.Box { w: .Fill, h: .Fill, style: shade }) { mut v =>
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.col("panel", ui.Box { w: .Fixed(420.0), h: .Hug, gap: INSET, pad: ui.Insets.xy(20.0, 20.0), style: panel }) { mut v =>
+                v.on_click(.Nothing)
+                v.row("head", ui.Box { h: .Fixed(24.0), align: .Center, gap: SPACE }) { mut v =>
+                    draw_icon(mut v, "sign", "lock", ICON_LIST, l.text)
+                    v.text_box("title", "Password for ${short(p.user, 30)}", .Fill, .Fixed(22.0), head)
+                }
+                let n: u64 = 0
+                for line in folded(p.message, 56, 5) { v.text_box("message$n", line, .Fill, .Fixed(18.0), quiet); n += 1 }
+                v.row("password", ui.Box { h: .Fixed(40.0), align: .Center, gap: TIGHT, pad: ui.Insets.xy(INSET, 0.0), style: field }) { mut v =>
+                    if p.secret.is_empty() { v.text("label", if p.label.is_empty() { "Password" } else { p.label.clone() }, quiet) } else {
+                        v.text("dots", if p.seen { short(p.secret, 40) } else { dots(p.secret) }, typed)
+                        v.row("caret", ui.Box { w: .Fixed(2.0), h: .Fixed(18.0), style: caret }) { mut _v => }
+                    }
+                }
+                v.on_input() { move e =>
+                    match e.kind {
+                        .Text { text } => ui.Reply.Send(Say.Add { text: text.clone() })
+                        _ => .Pass
+                    }
+                }
+                v.row("foot", ui.Box { h: .Fixed(CONTROL), align: .Center, gap: SPACE }) { mut v =>
+                    let note = if p.waiting { "Checking…" } else if p.failed { "Wrong password. Try again." } else { short(p.note, 40) }
+                    v.text_box("note", note, .Fill, .Fixed(18.0), if p.failed && !p.waiting { wrong } else { quiet })
+                    prompt_key(p, "cancel", "Cancel", false, .Cancel, mut v)
+                    prompt_key(p, "unlock", "Unlock", true, .Enter, mut v)
+                }
+            }
+        }
+    }
+}
+
+fn char_count(s: str) -> u64 {
+    let n: u64 = 0
+    for _ in s.chars() { n += 1 }
+    n
+}
+
+/// The text in lines of at most `wide` letters, and at most `most` lines.
+pub fn folded(text: str, wide: u64, most: u64) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    for word in text.replace("\n", " ").split(" ") {
+        if word.is_empty() { continue }
+        if !now.is_empty() && char_count(now) + char_count(word) + 1 > wide { out.push(now.clone()); now = "" }
+        if !now.is_empty() { now.push(" ") }
+        now.push(short(word, wide))
+    }
+    if !now.is_empty() { out.push(now) }
+    if out.len() > most { out[0..most].to_vec() } else { out }
+}
+
+impl ui.App<Say> for Prompt {
+    fn draw(s: Prompt, mut v: ui.View<Say>) { draw_prompt(s, mut v) }
+    fn on(mut s: Prompt, msg: Say, mut cmds: ui.Cmds<Say>) { cmds.focus(prompt_id()); s.press(msg) }
+}

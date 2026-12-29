@@ -1,0 +1,431 @@
+/// Native Blood desktop widget views shared by the live Background wallpaper layer (`wall.blood`)
+/// and the interactive preview (`rice-shell mockup`).
+namespace bar
+
+@derive(Copy, Eq)
+pub enum WallMsg {
+    Nothing
+    MediaPrev
+    MediaToggle
+    MediaNext
+    OpenCalendar
+    OpenUsage
+    OpenVpn
+}
+
+fn w_font(pt: f32, mono: bool) -> ui.Font {
+    ui.Font { size_pt: pt, face: if mono { ui.FACE_TABULAR_MONO } else { TEXT_FACE }, explicit_face: true }
+}
+
+fn w_card(l: Look, mut v: ui.View<WallMsg>, alpha: f32) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(l.raised.with_alpha(alpha))
+        radius: ROUND
+        border: .Some(l.text.with_alpha(BAR_HAIR * 1.4))
+        border_w: LINE
+    })
+}
+
+fn w_subcard(l: Look, mut v: ui.View<WallMsg>) -> ui.StyleId {
+    v.style(ui.Style {
+        bg: .Some(l.surface.with_alpha(0.55))
+        radius: 8.0
+        border: .Some(l.text.with_alpha(HAIR))
+        border_w: 1.0
+    })
+}
+
+fn w_meter(key: str, l: Look, wide: f32, pct_u64: u64, warn: bool, mut v: ui.View<WallMsg>) {
+    let pct = std.num.clamp(pct_u64.to_f32() / 100.0, 0.0, 1.0)
+    let track = v.style(ui.Style { bg: .Some(l.text.with_alpha(PICKED)), radius: 2.0 })
+    let fill = v.style(ui.Style { bg: .Some(if warn { l.error } else { l.text }), radius: 2.0 })
+    v.row(key, ui.Box { w: .Fixed(wide), h: .Fixed(4.0), style: track }) { mut v =>
+        if pct > 0.01 {
+            v.row("fill", ui.Box { w: .Fixed(wide * pct), h: .Fill, style: fill }) { mut _v => }
+        }
+    }
+}
+
+fn w_badge(key: str, l: Look, icon: str, text: str, ok: bool, msg: WallMsg, mut v: ui.View<WallMsg>) {
+    let pill = v.style(ui.Style { bg: .Some(l.surface.with_alpha(0.75)), radius: 999.0, border: .Some(l.text.with_alpha(HAIR)), border_w: 1.0, hover_bg: .Some(l.text.with_alpha(HOVER)) })
+    let fg = if ok { l.text } else { l.muted }
+    let words = v.style(ui.Style { color: .Some(fg), font: w_font(12.0, false), text_align: .Some(.Left) })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(26.0), align: .Center, gap: 6.0, pad: ui.Insets.xy(10.0, 0.0), style: pill }) { mut v =>
+        if msg != .Nothing { v.on_click(msg) }
+        if !icon.is_empty() { draw_icon(mut v, "ic", icon, 14.0, fg) }
+        v.text("t", text, words)
+    }
+}
+
+fn vpn_label(vpn: Option<bool>) -> (str, bool) {
+    match vpn {
+        .Some(true) => ("VPN · Secured", true)
+        .Some(false) => ("VPN · Off", false)
+        .None => ("", false)
+    }
+}
+
+/// Draws the chosen widget layout inside the wallpaper's full-screen `ui.View`.
+pub fn draw_desktop_widgets(layout: WidgetLayout, l: Look, d: WidgetData, top_offset: f32, mut v: ui.View<WallMsg>) {
+    let eff = resolve_widget_layout(layout, v.width(), v.height())
+    match eff {
+        .Off => ()
+        .Bento => draw_bento_rail(l, d, top_offset, mut v)
+        .Editorial => draw_editorial(l, d, top_offset, mut v)
+        .Portrait => draw_portrait(l, d, top_offset, mut v)
+        .Auto => ()
+    }
+}
+
+fn draw_bento_rail(l: Look, d: WidgetData, top_offset: f32, mut v: ui.View<WallMsg>) {
+    let card = w_card(l, mut v, 0.90)
+    let sub = w_subcard(l, mut v)
+    let kicker = v.style(ui.Style { color: .Some(l.muted), font: w_font(11.0, true), text_align: .Some(.Left) })
+    let big_clk = v.style(ui.Style { color: .Some(l.text), font: w_font(44.0, true), text_align: .Some(.Left) })
+    let stat_num = v.style(ui.Style { color: .Some(l.text), font: w_font(20.0, true), text_align: .Some(.Left) })
+    let label = v.style(ui.Style { color: .Some(l.text), font: w_font(13.5, false), text_align: .Some(.Left) })
+    let muted = v.style(ui.Style { color: .Some(l.muted), font: w_font(12.5, false), text_align: .Some(.Left) })
+    let right_num = v.style(ui.Style { color: .Some(l.text), font: w_font(12.5, true), text_align: .Some(.Right) })
+    let cover = v.style(ui.Style { bg: .Some(l.text.with_alpha(PICKED)), radius: 8.0, border: .Some(l.text.with_alpha(HAIR)), border_w: 1.0 })
+    let play_btn = v.style(ui.Style { bg: .Some(l.text), radius: 14.0, hover_bg: .Some(l.text.with_alpha(0.85)) })
+    let btn_soft = v.style(ui.Style { bg: .Some(l.text.with_alpha(HOVER)), radius: 14.0, hover_bg: .Some(l.text.with_alpha(PICKED)) })
+    let (vpn_txt, vpn_on) = vpn_label(d.vpn)
+
+    v.row("w_rail_wrap", ui.Box { w: .Fill, h: .Fill, align: .Start, justify: .End, pad: ui.Insets { left: 20.0, top: top_offset, right: 24.0, bottom: 24.0, specified: true } }) { mut v =>
+        v.col("rail", ui.Box { w: .Fixed(364.0), h: .Hug, gap: 12.0 }) { mut v =>
+            // Clock + Weather + Status pills
+            v.col("clock_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.xy(18.0, 16.0), style: card }) { mut v =>
+                v.on_click(.OpenCalendar)
+                v.row("top", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("k", d.date_upper, kicker)
+                    v.spacer("sp", .Fill, .Fixed(1.0))
+                    if !d.weather.is_empty() { w_badge("wx", l, d.weather_icon, d.weather, true, .Nothing, mut v) }
+                }
+                v.text_box("time", d.time, .Fill, .Fixed(48.0), big_clk)
+                if !vpn_txt.is_empty() || d.updates > 0 {
+                    v.row("chips", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                        if !vpn_txt.is_empty() { w_badge("vpn", l, "shield", vpn_txt, vpn_on, .OpenVpn, mut v) }
+                        if d.updates > 0 { w_badge("up", l, "update", "${d.updates} updates", false, .Nothing, mut v) }
+                    }
+                }
+            }
+
+            // System Vitals Pair
+            v.row("vitals", ui.Box { w: .Fill, h: .Hug, gap: 12.0 }) { mut v =>
+                v.col("cpu_card", ui.Box { w: .Fill, h: .Fixed(118.0), gap: 8.0, pad: ui.Insets.xy(14.0, 14.0), style: card }) { mut v =>
+                    v.row("h", ui.Box { w: .Fill, h: .Fixed(18.0), align: .Center, gap: 6.0 }) { mut v =>
+                        draw_icon(mut v, "ic", "gauge", 14.0, l.muted)
+                        v.text("k", if d.has_gpu { "CPU / GPU" } else { "CPU" }, kicker)
+                    }
+                    let cpu_val = if d.cpu_temp > 0 { "${d.cpu_pct}% · ${d.cpu_temp}°" } else { "${d.cpu_pct}%" }
+                    v.text_box("v", cpu_val, .Fill, .Fixed(26.0), stat_num)
+                    w_meter("m1", l, 148.0, d.cpu_pct, d.cpu_temp >= 85, mut v)
+                    if d.has_gpu {
+                        v.row("gpu", ui.Box { w: .Fill, h: .Fixed(16.0), align: .Center }) { mut v =>
+                            v.text("gl", "GPU · ${d.gpu_temp}°C", muted)
+                            v.spacer("s", .Fill, .Fixed(1.0))
+                            v.text("gp", "${d.gpu_pct}%", right_num)
+                        }
+                    }
+                }
+                v.col("ram_card", ui.Box { w: .Fill, h: .Fixed(118.0), gap: 8.0, pad: ui.Insets.xy(14.0, 14.0), style: card }) { mut v =>
+                    v.row("h", ui.Box { w: .Fill, h: .Fixed(18.0), align: .Center, gap: 6.0 }) { mut v =>
+                        draw_icon(mut v, "ic", "layout-grid", 14.0, l.muted)
+                        v.text("k", "MEMORY", kicker)
+                    }
+                    v.text_box("v", format_tenths_gb(d.ram_used_tenths), .Fill, .Fixed(26.0), stat_num)
+                    w_meter("m2", l, 148.0, d.ram_pct, d.ram_pct >= 90, mut v)
+                    if d.disk_free_gb > 0 {
+                        v.row("disk", ui.Box { w: .Fill, h: .Fixed(16.0), align: .Center }) { mut v =>
+                            v.text("dl", "NVMe free", muted)
+                            v.spacer("s", .Fill, .Fixed(1.0))
+                            v.text("dp", "${d.disk_free_gb} GB", right_num)
+                        }
+                    }
+                }
+            }
+
+            // Now Playing (shown when media is active)
+            if !d.media_title.is_empty() {
+                v.col("media_card", ui.Box { w: .Fill, h: .Hug, gap: 12.0, pad: ui.Insets.xy(16.0, 14.0), style: card }) { mut v =>
+                    v.row("row", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                        v.row("art", ui.Box { w: .Fixed(44.0), h: .Fixed(44.0), align: .Center, justify: .Center, style: cover }) { mut v =>
+                            draw_icon(mut v, "mu", "music", 20.0, l.text)
+                        }
+                        v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text_box("t", short(d.media_title, 24), .Fill, .Fixed(19.0), label)
+                            v.text_box("a", short(d.media_artist, 26), .Fill, .Fixed(17.0), muted)
+                        }
+                        v.row("prev", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: btn_soft }) { mut v =>
+                            v.on_click(.MediaPrev)
+                            draw_icon(mut v, "p", "skip-back", 14.0, l.text)
+                        }
+                        v.row("play", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: play_btn }) { mut v =>
+                            v.on_click(.MediaToggle)
+                            draw_icon(mut v, "pl", if d.media_playing { "pause" } else { "play" }, 14.0, l.ink)
+                        }
+                        v.row("next", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: btn_soft }) { mut v =>
+                            v.on_click(.MediaNext)
+                            draw_icon(mut v, "n", "skip-forward", 14.0, l.text)
+                        }
+                    }
+                    w_meter("prog", l, 332.0, d.media_pct, false, mut v)
+                }
+            }
+
+            // AI Limits & Next Event
+            let has_ai = d.claude_left is .Some(_) || d.antigravity_left is .Some(_) || d.codex_left is .Some(_)
+            if has_ai || !d.events.is_empty() {
+                let ai_count: u64 = (if d.claude_left is .Some(_) { 1 } else { 0 }) + (if d.antigravity_left is .Some(_) { 1 } else { 0 }) + (if d.codex_left is .Some(_) { 1 } else { 0 })
+                let bar_w: f32 = if ai_count >= 3 { 84.0 } else if ai_count == 2 { 142.0 } else { 308.0 }
+                v.col("ai_card", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.xy(16.0, 14.0), style: card }) { mut v =>
+                    v.on_click(.OpenUsage)
+                    v.row("h", ui.Box { w: .Fill, h: .Fixed(18.0), align: .Center }) { mut v =>
+                        v.text("k", if has_ai && !d.events.is_empty() { "AI LIMITS & AGENDA" } else if has_ai { "AI LIMITS" } else { "AGENDA" }, kicker)
+                        v.spacer("s", .Fill, .Fixed(1.0))
+                        if has_ai { v.text("r", "5h used", muted) }
+                    }
+                    if has_ai {
+                        v.row("bars", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                            if d.claude_left is .Some(p) {
+                                v.col("b1", ui.Box { w: .Fill, h: .Hug, gap: 5.0, pad: ui.Insets.xy(10.0, 8.0), style: sub }) { mut v =>
+                                    v.row("t", ui.Box { w: .Fill, h: .Fixed(16.0) }) { mut v => v.text("n", "Claude", muted); v.spacer("s", .Fill, .Fixed(1.0)); v.text("p", "$p%", right_num) }
+                                    w_meter("m", l, bar_w, p, p >= 85, mut v)
+                                }
+                            }
+                            if d.antigravity_left is .Some(p) {
+                                v.col("b2", ui.Box { w: .Fill, h: .Hug, gap: 5.0, pad: ui.Insets.xy(10.0, 8.0), style: sub }) { mut v =>
+                                    v.row("t", ui.Box { w: .Fill, h: .Fixed(16.0) }) { mut v => v.text("n", "Gemini", muted); v.spacer("s", .Fill, .Fixed(1.0)); v.text("p", "$p%", right_num) }
+                                    w_meter("m", l, bar_w, p, p >= 85, mut v)
+                                }
+                            }
+                            if d.codex_left is .Some(p) {
+                                v.col("b3", ui.Box { w: .Fill, h: .Hug, gap: 5.0, pad: ui.Insets.xy(10.0, 8.0), style: sub }) { mut v =>
+                                    v.row("t", ui.Box { w: .Fill, h: .Fixed(16.0) }) { mut v => v.text("n", "Codex", muted); v.spacer("s", .Fill, .Fixed(1.0)); v.text("p", "$p%", right_num) }
+                                    w_meter("m", l, bar_w, p, p >= 85, mut v)
+                                }
+                            }
+                        }
+                    }
+                    if !d.events.is_empty() {
+                        let ev = d.events[0].clone()
+                        v.row("ev", ui.Box { w: .Fill, h: .Fixed(34.0), align: .Center, gap: 8.0, pad: ui.Insets.xy(10.0, 0.0), style: sub }) { mut v =>
+                            v.on_click(.OpenCalendar)
+                            draw_icon(mut v, "ic", "command", 14.0, l.muted)
+                            v.text_box("t", short("${ev.time} · ${ev.title}", 36), .Fill, .Fixed(18.0), label)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_editorial(l: Look, d: WidgetData, top_offset: f32, mut v: ui.View<WallMsg>) {
+    let card = w_card(l, mut v, 0.88)
+    let hero_time = v.style(ui.Style { color: .Some(l.text), font: w_font(84.0, true), text_align: .Some(.Left) })
+    let hero_date = v.style(ui.Style { color: .Some(l.muted), font: w_font(16.0, false), text_align: .Some(.Left) })
+    let kicker = v.style(ui.Style { color: .Some(l.muted), font: w_font(11.0, true), text_align: .Some(.Left) })
+    let label = v.style(ui.Style { color: .Some(l.text), font: w_font(14.0, false), text_align: .Some(.Left) })
+    let mono = v.style(ui.Style { color: .Some(l.text), font: w_font(14.0, true), text_align: .Some(.Left) })
+    let muted = v.style(ui.Style { color: .Some(l.muted), font: w_font(12.5, false), text_align: .Some(.Left) })
+    let play_btn = v.style(ui.Style { bg: .Some(l.text), radius: 14.0, hover_bg: .Some(l.text.with_alpha(0.85)) })
+    let ai_left: Option<u64> = if d.antigravity_left is .Some(p) { .Some(p) } else if d.claude_left is .Some(p) { .Some(p) } else { d.codex_left }
+
+    v.col("w_editorial", ui.Box { w: .Fill, h: .Fill, justify: .SpaceBetween, pad: ui.Insets { left: 40.0, top: top_offset + 24.0, right: 40.0, bottom: 32.0, specified: true } }) { mut v =>
+        // Borderless hero clock on wallpaper
+        v.col("hero", ui.Box { w: .Hug, h: .Hug, gap: 6.0 }) { mut v =>
+            v.on_click(.OpenCalendar)
+            v.text_box("time", d.time, .Fixed(380.0), .Fixed(88.0), hero_time)
+            let sub_line = if d.weather.is_empty() { d.date_long.clone() } else { "${d.date_long}  ·  ${d.weather}" }
+            v.text_box("date", sub_line, .Fixed(460.0), .Fixed(22.0), hero_date)
+        }
+
+        // Bottom floating strip
+        v.row("bottom_strip", ui.Box { w: .Fill, h: .Hug, align: .End, justify: .SpaceBetween, gap: 16.0 }) { mut v =>
+            if !d.media_title.is_empty() {
+                v.col("media", ui.Box { w: .Fixed(340.0), h: .Hug, gap: 10.0, pad: ui.Insets.xy(16.0, 14.0), style: card }) { mut v =>
+                    v.row("r", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 12.0 }) { mut v =>
+                        draw_icon(mut v, "mu", "music", 18.0, l.text)
+                        v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text_box("t", short(d.media_title, 26), .Fill, .Fixed(19.0), label)
+                            v.text_box("a", short(d.media_artist, 28), .Fill, .Fixed(16.0), muted)
+                        }
+                        v.row("play", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: play_btn }) { mut v =>
+                            v.on_click(.MediaToggle)
+                            draw_icon(mut v, "p", if d.media_playing { "pause" } else { "play" }, 14.0, l.ink)
+                        }
+                        v.row("next", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v =>
+                            v.on_click(.MediaNext)
+                            draw_icon(mut v, "n", "skip-forward", 16.0, l.muted)
+                        }
+                    }
+                    w_meter("m", l, 308.0, d.media_pct, false, mut v)
+                }
+            } else {
+                v.spacer("left_empty", .Fixed(1.0), .Fixed(1.0))
+            }
+
+            v.row("glance", ui.Box { w: .Hug, h: .Hug, align: .Center, gap: 22.0, pad: ui.Insets.xy(20.0, 14.0), style: card }) { mut v =>
+                v.col("g1", ui.Box { w: .Hug, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.text("k", "SYSTEM", kicker)
+                    let sys = if d.has_gpu { "CPU ${d.cpu_temp}° · GPU ${d.gpu_temp}°" } else { "CPU ${d.cpu_pct}% · ${d.cpu_temp}°" }
+                    v.text("v", sys, mono)
+                }
+                v.col("g2", ui.Box { w: .Hug, h: .Hug, gap: 3.0 }) { mut v =>
+                    v.text("k", "MEMORY", kicker)
+                    v.text("v", "${d.ram_used_tenths / 10}.${d.ram_used_tenths % 10} / ${d.ram_total_gb} GB", mono)
+                }
+                if ai_left is .Some(p) {
+                    v.col("g3", ui.Box { w: .Hug, h: .Hug, gap: 3.0 }) { mut v =>
+                        v.on_click(.OpenUsage)
+                        v.text("k", if d.antigravity_left is .Some(_) { "GEMINI 5H" } else { "AI 5H" }, kicker)
+                        v.text("v", "$p% used", mono)
+                    }
+                }
+                if d.vpn is .Some(on) {
+                    v.col("g4", ui.Box { w: .Hug, h: .Hug, gap: 3.0 }) { mut v =>
+                        v.on_click(.OpenVpn)
+                        v.text("k", "VPN", kicker)
+                        v.text("v", if on { "Secured" } else { "Off" }, mono)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn draw_portrait(l: Look, d: WidgetData, top_offset: f32, mut v: ui.View<WallMsg>) {
+    let card = w_card(l, mut v, 0.90)
+    let sub = w_subcard(l, mut v)
+    let kicker = v.style(ui.Style { color: .Some(l.muted), font: w_font(11.0, true), text_align: .Some(.Left) })
+    let big_clk = v.style(ui.Style { color: .Some(l.text), font: w_font(56.0, true), text_align: .Some(.Left) })
+    let label = v.style(ui.Style { color: .Some(l.text), font: w_font(13.5, false), text_align: .Some(.Left) })
+    let muted = v.style(ui.Style { color: .Some(l.muted), font: w_font(12.5, false), text_align: .Some(.Left) })
+    let right_num = v.style(ui.Style { color: .Some(l.text), font: w_font(12.5, true), text_align: .Some(.Right) })
+    let play_btn = v.style(ui.Style { bg: .Some(l.text), radius: 14.0, hover_bg: .Some(l.text.with_alpha(0.85)) })
+    let btn_soft = v.style(ui.Style { bg: .Some(l.text.with_alpha(HOVER)), radius: 14.0, hover_bg: .Some(l.text.with_alpha(PICKED)) })
+    let (vpn_txt, vpn_on) = vpn_label(d.vpn)
+
+    let box_w = std.num.min(std.num.max(v.width() - 56.0, 420.0), 720.0)
+    let half_bar = (box_w - 14.0) / 2.0 - 32.0
+    let full_bar = box_w - 32.0
+
+    v.col("w_portrait_wrap", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Start, pad: ui.Insets { left: 24.0, top: top_offset + 12.0, right: 24.0, bottom: 24.0, specified: true } }) { mut v =>
+        v.col("stack", ui.Box { w: .Fixed(box_w), h: .Hug, gap: 14.0 }) { mut v =>
+            // Hero Clock + Weather + Status
+            v.col("clock", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.xy(20.0, 18.0), style: card }) { mut v =>
+                v.on_click(.OpenCalendar)
+                v.row("h", ui.Box { w: .Fill, h: .Hug, align: .Center }) { mut v =>
+                    v.text("k", d.date_upper, kicker)
+                    v.spacer("s", .Fill, .Fixed(1.0))
+                    if !d.weather.is_empty() { w_badge("w", l, d.weather_icon, d.weather, true, .Nothing, mut v) }
+                }
+                v.text_box("t", d.time, .Fill, .Fixed(60.0), big_clk)
+                if !vpn_txt.is_empty() || d.updates > 0 || d.disk_free_gb > 0 {
+                    v.row("b", ui.Box { w: .Fill, h: .Hug, gap: 8.0 }) { mut v =>
+                        if !vpn_txt.is_empty() { w_badge("v", l, "shield", vpn_txt, vpn_on, .OpenVpn, mut v) }
+                        if d.disk_free_gb > 0 { w_badge("d", l, "layout-grid", "${d.disk_free_gb} GB free", false, .Nothing, mut v) }
+                        if d.updates > 0 { w_badge("u", l, "update", "${d.updates} updates", false, .Nothing, mut v) }
+                    }
+                }
+            }
+
+            // Two-column Bento: System + AI Quotas
+            v.row("mid", ui.Box { w: .Fill, h: .Hug, gap: 14.0 }) { mut v =>
+                v.col("sys", ui.Box { w: .Fill, h: .Fixed(172.0), gap: 10.0, pad: ui.Insets.xy(16.0, 16.0), style: card }) { mut v =>
+                    v.text("k", "SYSTEM", kicker)
+                    v.col("c1", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        let cl = if d.cpu_temp > 0 { "CPU · ${d.cpu_temp}°" } else { "CPU" }
+                        v.row("r", ui.Box { w: .Fill, h: .Fixed(16.0) }) { mut v => v.text("l", cl, muted); v.spacer("s", .Fill, .Fixed(1.0)); v.text("p", "${d.cpu_pct}%", right_num) }
+                        w_meter("m", l, half_bar, d.cpu_pct, d.cpu_temp >= 85, mut v)
+                    }
+                    if d.has_gpu {
+                        v.col("c2", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                            v.row("r", ui.Box { w: .Fill, h: .Fixed(16.0) }) { mut v => v.text("l", "GPU · ${d.gpu_temp}°", muted); v.spacer("s", .Fill, .Fixed(1.0)); v.text("p", "${d.gpu_pct}%", right_num) }
+                            w_meter("m", l, half_bar, d.gpu_pct, d.gpu_temp >= 85, mut v)
+                        }
+                    }
+                    v.col("c3", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                        v.row("r", ui.Box { w: .Fill, h: .Fixed(16.0) }) { mut v => v.text("l", "RAM · ${format_tenths_gb(d.ram_used_tenths)}", muted); v.spacer("s", .Fill, .Fixed(1.0)); v.text("p", "${d.ram_pct}%", right_num) }
+                        w_meter("m", l, half_bar, d.ram_pct, d.ram_pct >= 90, mut v)
+                    }
+                }
+                v.col("ai", ui.Box { w: .Fill, h: .Fixed(172.0), gap: 10.0, pad: ui.Insets.xy(16.0, 16.0), style: card }) { mut v =>
+                    v.on_click(.OpenUsage)
+                    v.text("k", "AI LIMITS (5H USED)", kicker)
+                    let any_ai = false
+                    if d.claude_left is .Some(p) {
+                        any_ai = true
+                        v.col("a1", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                            v.row("r", ui.Box { w: .Fill, h: .Fixed(16.0) }) { mut v => v.text("l", "Claude", muted); v.spacer("s", .Fill, .Fixed(1.0)); v.text("p", "$p%", right_num) }
+                            w_meter("m", l, half_bar, p, p >= 85, mut v)
+                        }
+                    }
+                    if d.antigravity_left is .Some(p) {
+                        any_ai = true
+                        v.col("a2", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                            v.row("r", ui.Box { w: .Fill, h: .Fixed(16.0) }) { mut v => v.text("l", "Gemini", muted); v.spacer("s", .Fill, .Fixed(1.0)); v.text("p", "$p%", right_num) }
+                            w_meter("m", l, half_bar, p, p >= 85, mut v)
+                        }
+                    }
+                    if d.codex_left is .Some(p) {
+                        any_ai = true
+                        v.col("a3", ui.Box { w: .Fill, h: .Hug, gap: 4.0 }) { mut v =>
+                            v.row("r", ui.Box { w: .Fill, h: .Fixed(16.0) }) { mut v => v.text("l", "Codex", muted); v.spacer("s", .Fill, .Fixed(1.0)); v.text("p", "$p%", right_num) }
+                            w_meter("m", l, half_bar, p, p >= 85, mut v)
+                        }
+                    }
+                    if !any_ai {
+                        v.text("none", "No usage data yet", muted)
+                    }
+                }
+            }
+
+            // Upcoming Calendar Agenda (shown if events exist)
+            if !d.events.is_empty() {
+                v.col("agenda", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.xy(16.0, 16.0), style: card }) { mut v =>
+                    v.on_click(.OpenCalendar)
+                    v.row("h", ui.Box { w: .Fill, h: .Fixed(18.0) }) { mut v =>
+                        v.text("k", "UPCOMING", kicker)
+                        v.spacer("s", .Fill, .Fixed(1.0))
+                        v.text("c", "${d.events.len()} ${if d.events.len() == 1 { "event" } else { "events" }}", muted)
+                    }
+                    for i in 0..d.events.len() {
+                        let ev = d.events[i].clone()
+                        v.row("e$i", ui.Box { w: .Fill, h: .Fixed(38.0), align: .Center, gap: 10.0, pad: ui.Insets.xy(12.0, 0.0), style: sub }) { mut v =>
+                            v.text("tm", ev.time, right_num)
+                            v.text_box("ti", short(ev.title, 48), .Fill, .Fixed(18.0), label)
+                        }
+                    }
+                }
+            }
+
+            // Now Playing card (full-width when media is active)
+            if !d.media_title.is_empty() {
+                v.col("media", ui.Box { w: .Fill, h: .Hug, gap: 10.0, pad: ui.Insets.xy(16.0, 14.0), style: card }) { mut v =>
+                    v.text("k", "NOW PLAYING", kicker)
+                    v.row("r", ui.Box { w: .Fill, h: .Hug, align: .Center, gap: 10.0 }) { mut v =>
+                        v.col("meta", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text_box("t", short(d.media_title, 44), .Fill, .Fixed(19.0), label)
+                            v.text_box("a", short(d.media_artist, 48), .Fill, .Fixed(16.0), muted)
+                        }
+                        v.row("prev", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: btn_soft }) { mut v =>
+                            v.on_click(.MediaPrev)
+                            draw_icon(mut v, "pr", "skip-back", 14.0, l.text)
+                        }
+                        v.row("pl", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: play_btn }) { mut v =>
+                            v.on_click(.MediaToggle)
+                            draw_icon(mut v, "p", if d.media_playing { "pause" } else { "play" }, 14.0, l.ink)
+                        }
+                        v.row("next", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: btn_soft }) { mut v =>
+                            v.on_click(.MediaNext)
+                            draw_icon(mut v, "nx", "skip-forward", 14.0, l.text)
+                        }
+                    }
+                    w_meter("m", l, full_bar, d.media_pct, false, mut v)
+                }
+            }
+        }
+    }
+}

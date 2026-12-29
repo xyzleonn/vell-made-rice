@@ -1,0 +1,402 @@
+/// Polkit authentication agent over the system D-Bus socket and `polkit-agent-helper-1`.
+/// Keeps one non-blocking socket to `/run/dbus/system_bus_socket`; nothing here blocks the shell loop.
+namespace bar
+
+const SYSTEM_BUS: str = "/run/dbus/system_bus_socket"
+const AGENT_PATH: str = "/org/rice/PolkitAgent"
+const POLKIT_HELPER: str = "/usr/lib/polkit-1/polkit-agent-helper-1"
+const BUS_RETRY_NS: u64 = 5_000_000_000
+
+@derive(Copy, Eq)
+enum BusStage { Off, Auth, Hello, Registering, Ready }
+
+/// An active authentication request from polkitd.
+linear struct ActiveAuth {
+    sender: str
+    serial: u32
+    cookie: str
+    user: str
+    helper: Option<Hand>
+    got: std.bytes.Bytes
+}
+
+pub linear struct PromptRun {
+    bus: Option<std.os.Fd>
+    stage: BusStage
+    serial: u32
+    got: std.bytes.Bytes
+    out: std.bytes.Bytes
+    next_try: u64
+    active: Option<ActiveAuth>
+    open: Option<Sheet<Prompt, Say>>
+    net_changed: bool
+}
+
+pub fn PromptRun.new() -> PromptRun {
+    PromptRun { bus: .None, stage: .Off, serial: 0, got: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), next_try: 0, active: .None, open: .None, net_changed: false }
+}
+
+pub fn PromptRun.is_open(r: PromptRun) -> bool { r.open is .Some(_) }
+
+/// True if NetworkManager emitted a signal on the shared system D-Bus connection.
+pub fn PromptRun.take_net_changed(mut r: PromptRun) -> bool { std.mem.replace(mut r.net_changed, false) }
+
+/// Raw fd of the system bus socket when connected, so the main loop wakes immediately on a plea.
+pub fn PromptRun.fd(r: PromptRun) -> Option<i32> {
+    if r.bus is .Some(fd) { .Some(fd.borrow().raw_fd()) } else { .None }
+}
+
+fn PromptRun.next_serial(mut r: PromptRun) -> u32 {
+    r.serial += 1
+    if r.serial == 0u32 { r.serial = 1u32 }
+    r.serial
+}
+
+fn PromptRun.enqueue(mut r: PromptRun, bytes: Vec<u8>) {
+    r.out.push_bytes(bytes)
+}
+
+fn PromptRun.send_letter(mut r: PromptRun, l: Letter) {
+    r.enqueue(l.bytes())
+}
+
+fn drop_fd(move f: Option<std.os.Fd>) needs { std.sys.Net } {
+    match move f {
+        .Some(fd) => std.sys.Net.close_quiet(move fd)
+        .None => ()
+    }
+}
+
+fn drop_active(move a: Option<ActiveAuth>) needs { std.sys.Process } {
+    match move a {
+        .Some(old) => { let ActiveAuth { helper, .. } = move old; drop_hand(move helper) }
+        .None => ()
+    }
+}
+
+fn PromptRun.drop_bus(mut r: PromptRun, now: u64) needs { std.sys.Net, std.sys.Process, ui.WindowHost } {
+    drop_fd(std.mem.replace(mut r.bus, .None))
+    r.stage = .Off
+    r.got.clear()
+    r.out.clear()
+    r.next_try = now + BUS_RETRY_NS
+    r.stop_active()
+}
+
+fn PromptRun.stop_active(mut r: PromptRun) needs { std.sys.Process, ui.WindowHost } {
+    drop_active(std.mem.replace(mut r.active, .None))
+    if std.mem.take(mut r.open) is .Some(s) {
+        let gone = s
+        gone.win.close()
+    }
+}
+
+fn current_uid() -> Option<u64> needs { std.sys.Fs } {
+    uid_of_status(small("/proc/self/status"))
+}
+
+fn current_session() -> str needs { std.sys.Env, std.sys.Fs } {
+    if std.sys.Env.var("XDG_SESSION_ID") is .Some(s) && !s.trim().is_empty() { return s.trim().clone() }
+    let audit = small("/proc/self/sessionid")
+    if !audit.is_empty() && audit != "4294967295" { return audit }
+    ""
+}
+
+fn current_locale() -> str needs { std.sys.Env } {
+    if std.sys.Env.var("LANG") is .Some(s) && !s.trim().is_empty() { return s.trim().clone() }
+    "en_US.UTF-8"
+}
+
+fn start_helper(user: str, cookie: str) -> Option<Hand> needs { std.sys.Process, std.sys.Clock } {
+    let .Some(h) = begin_hand([POLKIT_HELPER, user.clone()], user) else { return .None }
+    let ok = try h.child.write_all(std.bytes.of_str("$cookie\n"))
+    if ok is .Err(_) { drop_hand(.Some(move h)); return .None }
+    .Some(move h)
+}
+
+fn PromptRun.connect(mut r: PromptRun, now: u64) needs { std.sys.Host } {
+    if r.bus is .Some(_) || now < r.next_try { return }
+    if !there(POLKIT_HELPER) || current_session().is_empty() { r.next_try = now + 60 * SECOND; return }
+    let .Some(uid) = current_uid() else { r.next_try = now + 60 * SECOND; return }
+    let fd = std.sys.Unix.connect(SYSTEM_BUS) catch { std.sys.IoError { .. } => { r.next_try = now + BUS_RETRY_NS; return } }
+    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move fd); r.next_try = now + BUS_RETRY_NS; return } }
+    drop_fd(std.mem.replace(mut r.bus, .Some(move fd)))
+    r.stage = .Auth
+    r.serial = 0
+    r.got.clear()
+    r.out.clear()
+    // NUL credential byte + SASL EXTERNAL with hex-encoded ASCII UID
+    let hello = std.bytes.Bytes.new()
+    hello.push_byte(0u8)
+    hello.push_str("AUTH EXTERNAL ${hex_of("$uid")}\r\n")
+    r.out.push_bytes(hello.view_of())
+}
+
+fn PromptRun.flush_bus(mut r: PromptRun) -> bool needs { std.sys.Net } {
+    if r.out.is_empty() { return true }
+    let .Some(fd) = std.mem.replace(mut r.bus, .None) else { return false }
+    let ok = true
+    match try std.sys.Net.send(fd, r.out.view_of()) {
+        .Ok(_) => r.out.clear()
+        .Err(std.sys.IoError { kind, .. }) => { if !(kind is .WouldBlock) { ok = false } }
+    }
+    drop_fd(std.mem.replace(mut r.bus, .Some(move fd)))
+    ok
+}
+
+fn PromptRun.read_bus(mut r: PromptRun) -> bool needs { std.sys.Net } {
+    let .Some(fd) = std.mem.replace(mut r.bus, .None) else { return false }
+    let ok = true
+    loop {
+        let n = std.sys.Net.recv(fd, mut r.got) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) { ok = false }
+                break
+            }
+        }
+        if n == 0 { ok = false; break }
+        if r.got.len() > LETTER_MOST * 2 { ok = false; break }
+    }
+    drop_fd(std.mem.replace(mut r.bus, .Some(move fd)))
+    ok
+}
+
+/// Takes one `\r\n`-terminated SASL line from `got`.
+fn take_sasl_line(mut got: std.bytes.Bytes) -> Option<str> {
+    let raw = got.view_of()
+    let i: u64 = 0
+    while i + 1 < raw.len() {
+        if raw[i] == 13u8 && raw[i + 1] == 10u8 {
+            let line = lossy(raw[0..i])
+            got.consume(i + 2)
+            return .Some(line)
+        }
+        i += 1
+    }
+    .None
+}
+
+fn PromptRun.handle_letter(mut r: PromptRun, l: Letter, look: Look) -> bool needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    if r.stage == .Hello {
+        if l.kind == DBUS_REPLY && l.answers == 1u32 {
+            let serial = r.next_serial()
+            r.send_letter(register_agent_letter(serial, current_session(), current_locale(), AGENT_PATH))
+            // Reuse the same system D-Bus socket for NetworkManager signals instead of spawning `nmcli monitor`.
+            let m1 = r.next_serial()
+            r.send_letter(add_match_letter(m1, "type='signal',interface='org.freedesktop.NetworkManager'"))
+            let m2 = r.next_serial()
+            r.send_letter(add_match_letter(m2, "type='signal',interface='org.freedesktop.NetworkManager.Device'"))
+            r.stage = .Registering
+            return true
+        }
+        if l.kind == DBUS_ERROR && l.answers == 1u32 { return false }
+        return true
+    }
+    if l.kind == DBUS_SIGNAL && (l.interface == "org.freedesktop.NetworkManager" || l.interface == "org.freedesktop.NetworkManager.Device") {
+        r.net_changed = true
+        return true
+    }
+    if r.stage == .Registering {
+        if l.kind == DBUS_REPLY && l.answers == 2u32 { r.stage = .Ready; return true }
+        if l.kind == DBUS_ERROR && l.answers == 2u32 { return false }
+        return true
+    }
+    if l.kind != DBUS_CALL { return true }
+    if l.interface == "org.freedesktop.DBus.Peer" && l.member == "Ping" {
+        let s = r.next_serial()
+        r.send_letter(reply_letter(s, l.sender.clone(), l.serial))
+        return true
+    }
+    if l.interface != "org.freedesktop.PolicyKit1.AuthenticationAgent" { return true }
+    if l.member == "CancelAuthentication" {
+        let s = r.next_serial()
+        r.send_letter(reply_letter(s, l.sender.clone(), l.serial))
+        let cookie = read_cancel(l) ?? ""
+        if r.active is .Some(a) && a.cookie == cookie {
+            let (sender, serial) = (a.sender.clone(), a.serial)
+            r.stop_active()
+            let err_s = r.next_serial()
+            r.send_letter(error_letter(err_s, sender, serial, "org.freedesktop.PolicyKit1.Error.Cancelled", "Cancelled"))
+        }
+        return true
+    }
+    if l.member != "BeginAuthentication" { return true }
+    if r.active is .Some(_) {
+        let s = r.next_serial()
+        r.send_letter(error_letter(s, l.sender.clone(), l.serial, "org.freedesktop.PolicyKit1.Error.Failed", "Another prompt is open"))
+        return true
+    }
+    let .Some(plea) = read_plea(l) else {
+        let s = r.next_serial()
+        r.send_letter(error_letter(s, l.sender.clone(), l.serial, "org.freedesktop.PolicyKit1.Error.Failed", "Malformed request"))
+        return true
+    }
+    let me = current_uid() ?? 0
+    let .Some(uid) = whom(plea.users, me) else {
+        let s = r.next_serial()
+        r.send_letter(error_letter(s, l.sender.clone(), l.serial, "org.freedesktop.PolicyKit1.Error.Failed", "No user"))
+        return true
+    }
+    let user = name_of(small("/etc/passwd"), uid)
+    if user.is_empty() {
+        let s = r.next_serial()
+        r.send_letter(error_letter(s, l.sender.clone(), l.serial, "org.freedesktop.PolicyKit1.Error.Failed", "Unknown user"))
+        return true
+    }
+    let .Some(helper) = start_helper(user, plea.cookie) else {
+        let s = r.next_serial()
+        r.send_letter(error_letter(s, l.sender.clone(), l.serial, "org.freedesktop.PolicyKit1.Error.Failed", "Helper did not start"))
+        return true
+    }
+    let app = Prompt { look: look, message: plea.message, user: user.clone(), label: "Password", secret: "", seen: false, ready: false, waiting: false, failed: false, note: "", send: false, cancel: false, begun: false, wrong: 0 }
+    let .Some(sheet) = open_sheet("rice-prompt", move app) else {
+        drop_hand(.Some(move helper))
+        let s = r.next_serial()
+        r.send_letter(error_letter(s, l.sender.clone(), l.serial, "org.freedesktop.PolicyKit1.Error.Failed", "Window did not open"))
+        return true
+    }
+    drop_active(std.mem.replace(mut r.active, .Some(ActiveAuth { sender: l.sender.clone(), serial: l.serial, cookie: plea.cookie, user: user, helper: .Some(move helper), got: std.bytes.Bytes.new() })))
+    r.open = .Some(sheet)
+    true
+}
+
+/// One turn of the main loop. Returns true if a prompt just opened (so other panels can close).
+pub fn PromptRun.round(mut r: PromptRun, look: Look) -> bool needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    let was_open = r.is_open()
+    let now = std.sys.Clock.now()
+    r.connect(now)
+    if r.bus is .Some(_) {
+        if !r.flush_bus() || !r.read_bus() { r.drop_bus(now) }
+        else if r.stage == .Auth {
+            if take_sasl_line(mut r.got) is .Some(line) {
+                if line.starts_with("OK ") {
+                    r.out.push_str("BEGIN\r\n")
+                    let serial = r.next_serial()
+                    r.send_letter(hello_letter(serial))
+                    r.stage = .Hello
+                    let _ = r.flush_bus()
+                } else { r.drop_bus(now) }
+            }
+        } else {
+            loop {
+                match take_letter(mut r.got) {
+                    .None => break
+                    .Some(.None) => { r.drop_bus(now); break }
+                    .Some(.Some(letter)) => {
+                        if !r.handle_letter(letter, look) { r.drop_bus(now); break }
+                    }
+                }
+            }
+            if r.bus is .Some(_) && !r.flush_bus() { r.drop_bus(now) }
+        }
+    }
+    r.pump_active(look)
+    !was_open && r.is_open()
+}
+
+fn PromptRun.pump_active(mut r: PromptRun, look: Look) needs { ui.WindowHost, std.sys.Host } {
+    let .Some(active) = std.mem.replace(mut r.active, .None) else { return }
+    let .Some(open) = std.mem.take(mut r.open) else {
+        let ActiveAuth { helper, .. } = move active
+        drop_hand(move helper)
+        return
+    }
+    let a = move active
+    let s = open
+    if s.app.look != look { s.app.look = look; s.scene.invalidate() }
+
+    let done = false
+    let succeeded = false
+    let cancelled = false
+
+    // Read output from polkit-agent-helper-1
+    if std.mem.replace(mut a.helper, .None) is .Some(h) {
+        let running = move h
+        let more = read_now(mut running.child, mut a.got)
+        let restart_helper = false
+        for line in take_lines(mut a.got) {
+            match parse_helper_line(line) {
+                .Ask { prompt, visible } => {
+                    s.app.label = if prompt.is_empty() { "Password" } else { prompt }
+                    s.app.seen = visible
+                    s.app.ready = true
+                    s.app.waiting = false
+                    s.scene.invalidate()
+                }
+                .Note { text, error } => {
+                    s.app.note = text
+                    if error { s.app.failed = true }
+                    s.scene.invalidate()
+                }
+                .Success => { done = true; succeeded = true }
+                .Failure => {
+                    s.app.failed = true
+                    s.app.waiting = false
+                    s.app.ready = false
+                    s.app.secret = ""
+                    s.app.wrong += 1
+                    s.scene.invalidate()
+                    restart_helper = true
+                }
+                .Ignore => ()
+            }
+        }
+        if done {
+            drop_hand(.Some(move running))
+        } else if restart_helper || !more {
+            drop_hand(.Some(move running))
+            if !restart_helper && !s.app.failed { s.app.failed = true; s.app.waiting = false; s.app.secret = ""; s.scene.invalidate() }
+            a.got.clear()
+            drop_hand(std.mem.replace(mut a.helper, start_helper(a.user, a.cookie)))
+            if a.helper is .None { done = true; cancelled = true }
+        } else {
+            drop_hand(std.mem.replace(mut a.helper, .Some(move running)))
+        }
+    }
+
+    if !done {
+        let alive = s.round(10)
+        if !alive || s.app.cancel { done = true; cancelled = true }
+        else if s.app.send {
+            s.app.send = false
+            let secret = std.mem.take(mut s.app.secret)
+            s.app.waiting = true
+            s.app.ready = false
+            s.scene.invalidate()
+            if std.mem.replace(mut a.helper, .None) is .Some(h) {
+                let running = move h
+                let sent = try running.child.write_all(std.bytes.of_str("$secret\n"))
+                if sent is .Ok(_) { drop_hand(std.mem.replace(mut a.helper, .Some(move running))) } else {
+                    drop_hand(.Some(move running))
+                    s.app.failed = true
+                    s.app.waiting = false
+                    a.got.clear()
+                    drop_hand(std.mem.replace(mut a.helper, start_helper(a.user, a.cookie)))
+                    if a.helper is .None { done = true; cancelled = true }
+                }
+            }
+        }
+    }
+
+    if done {
+        let ActiveAuth { sender, serial, helper, .. } = move a
+        drop_hand(move helper)
+        s.win.close()
+        if r.bus is .Some(_) {
+            let reply_s = r.next_serial()
+            if succeeded { r.send_letter(reply_letter(reply_s, sender, serial)) }
+            else if cancelled { r.send_letter(error_letter(reply_s, sender, serial, "org.freedesktop.PolicyKit1.Error.Cancelled", "Cancelled")) }
+            let _ = r.flush_bus()
+        }
+    } else {
+        drop_active(std.mem.replace(mut r.active, .Some(move a)))
+        r.open = .Some(s)
+    }
+}
+
+pub fn PromptRun.close(move r: PromptRun) needs { ui.WindowHost, std.sys.Net, std.sys.Process } {
+    let PromptRun { bus, active, open, .. } = move r
+    drop_fd(move bus)
+    drop_active(move active)
+    if open is .Some(s) { let gone = s; gone.win.close() }
+}

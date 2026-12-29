@@ -1,0 +1,116 @@
+namespace bar
+
+test "a message comes back as it was sent, also in pieces" {
+    let w = Wire.new()
+    w.text("unix-session")
+    let l = Letter { kind: DBUS_CALL, serial: 7, path: "/a", interface: "b.c", member: "Do", to: "d.e", shape: "s", body: w.out.into_vec() }
+    let bytes = l.bytes()
+    let got = std.bytes.Bytes.new()
+    got.push_bytes(bytes[0..20])
+    assert take_letter(mut got) is .None
+    got.push_bytes(bytes[20..bytes.len()])
+    got.push_bytes(bytes)
+    for _ in 0..2u64 {
+        let .Some(.Some(back)) = take_letter(mut got) else { assert false; return }
+        assert back == l
+    }
+    assert got.is_empty()
+}
+
+test "broken messages end the talk" {
+    let got = std.bytes.Bytes.new()
+    for _ in 0..16u64 { got.push_byte(255u8) }
+    assert take_letter(mut got) is .Some(.None)
+}
+
+fn plea_body(cookie: str) -> Vec<u8> {
+    let w = Wire.new()
+    w.text("org.act")
+    w.text("Please")
+    w.text("icon")
+    let d = Wire.new()
+    d.text("k")
+    d.text("v")
+    w.u32(d.out.len().to_u32())
+    w.pad(8)
+    w.out.push_bytes(d.out.view_of())
+    w.text(cookie)
+    // two users of 0 and 1000, built at an 8 byte border as they are in the message
+    let u = Wire.new()
+    for uid in [0u32, 1000u32] {
+        u.pad(8)
+        u.text("unix-user")
+        let p = Wire.new()
+        p.text("uid")
+        p.signature("u")
+        p.u32(uid)
+        u.u32(p.out.len().to_u32())
+        u.pad(8)
+        u.out.push_bytes(p.out.view_of())
+    }
+    w.u32(u.out.len().to_u32())
+    w.pad(8)
+    w.out.push_bytes(u.out.view_of())
+    w.out.into_vec()
+}
+
+test "what polkit asks" {
+    let l = Letter { kind: DBUS_CALL, shape: "sssa{ss}sa(sa{sv})", body: plea_body("3-abc") }
+    assert read_plea(l) == .Some(Plea { message: "Please", cookie: "3-abc", users: [0, 1000] })
+    l.body = l.body[0..l.body.len() - 9].to_vec()
+    assert read_plea(l) is .None
+    // a second line would be read as the password
+    assert read_plea(Letter { kind: DBUS_CALL, shape: "sssa{ss}sa(sa{sv})", body: plea_body("a\nb") }) is .None
+}
+
+test "who is asked" {
+    assert whom([0, 1000], 1000) == .Some(1000) && whom([5, 0], 1000) == .Some(0) && whom([5], 1000) == .Some(5) && whom([], 0) is .None
+    assert name_of("root:x:0:0::/root:/bin/sh\nleon:x:1000:1000::/home/leon:/bin/fish", 1000) == "leon" && name_of("", 0) == ""
+}
+
+test "the helper's words" {
+    assert unescaped("Passwort f\\303\\274r leon:") == "Passwort für leon:" && unescaped("a\\\\b\\") == "a\\b\\"
+    assert parse_helper_line("PAM_PROMPT_ECHO_OFF Password: ") == HelperLine.Ask { prompt: "Password", visible: false }
+    assert parse_helper_line("PAM_PROMPT_ECHO_ON Code:") == HelperLine.Ask { prompt: "Code", visible: true }
+    assert parse_helper_line("PAM_ERROR_MSG Try again") == HelperLine.Note { text: "Try again", error: true }
+    assert parse_helper_line("PAM_TEXT_INFO Touch key") == HelperLine.Note { text: "Touch key", error: false }
+    assert parse_helper_line("SUCCESS") == HelperLine.Success
+    assert parse_helper_line("FAILURE") == HelperLine.Failure
+}
+
+test "sasl hex, uid, and registration" {
+    assert hex_of("1000") == "31303030"
+    assert uid_of_status("Name:\trice-shell\nUid:\t1000\t1000\t1000\t1000\nGid:\t1000\n") == .Some(1000)
+    assert uid_of_status("Name:\tx\n") is .None
+    let reg = register_agent_letter(2, "3", "en_US.UTF-8", "/org/rice/PolkitAgent")
+    let got = std.bytes.Bytes.new()
+    got.push_bytes(reg.bytes())
+    let .Some(.Some(back)) = take_letter(mut got) else { assert false; return }
+    assert back == reg
+    let r = Reader { from: back.body, at: 0 }
+    assert r.text() == .Some("unix-session")
+    let dlen = r.u32() ?? 0u32
+    assert dlen > 0u32
+    r.pad(8)
+    let end = r.at + dlen.to_u64()
+    assert r.text() == .Some("session-id")
+    assert r.variant() == .Some("3")
+    assert r.at == end
+    assert r.text() == .Some("en_US.UTF-8")
+    assert r.text() == .Some("/org/rice/PolkitAgent")
+}
+
+test "cancel and prompt state" {
+    let w = Wire.new()
+    w.text("cookie-42")
+    let l = Letter { kind: DBUS_CALL, shape: "s", body: w.out.into_vec() }
+    assert read_cancel(l) == .Some("cookie-42")
+    let p = Prompt { look: Look.night(), message: "Need root", user: "leon", label: "Password", secret: "", seen: false, ready: true, waiting: false, failed: false, note: "", send: false, cancel: false, begun: true, wrong: 0 }
+    p.press(.Add { text: "abc" })
+    p.press(.Erase)
+    assert p.secret == "ab"
+    p.press(.Enter)
+    assert p.send
+    p.press(.Cancel)
+    assert p.secret.is_empty() && p.cancel
+}

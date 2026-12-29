@@ -1,0 +1,72 @@
+/// How the overview looks: a box of tiles in the middle of the screen.
+namespace bar
+
+const SHOT_W: f32 = 420.0    // a picture of a screen, at most this wide
+const SHOT_H: f32 = 236.0    // and this high
+const PER_ROW: u64 = 3
+const SOFT: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.3, bounce: 0.18 }, exit: ui.motion.Spring { duration: 0.18, bounce: 0.0 } }
+
+pub fn draw_overview(o: Overview, mut v: ui.View<Over>) {
+    let no = ui.Mods {}
+    v.key(ui.KeyIn.F { n: 24 }, no, .Begin)
+    v.key(.Escape, no, .Close)
+
+    let l = o.look
+    let open = v.spring("open", if o.begun && !o.leaving { 1.0 } else { 0.0 }, SOFT)
+    let box = v.style(dialog_plate(l, open, 0.5))
+    let quiet = small_style(mut v, l.muted, false)
+
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("ground", ui.Box { w: .Fill, h: .Fill }) { mut v => v.on_click(.Close) }
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.on_click(.Close)
+            v.col("panel", ui.Box { w: .Hug, h: .Hug, gap: SPACE, pad: ui.Insets.xy(SPACE, SPACE), style: box }) { mut v =>
+                v.on_click(.Nothing)
+                if o.tiles.is_empty() { v.text_box("none", "No windows", .Fixed(SHOT_W), .Fixed(20.0), quiet) }
+                for row in 0..(o.tiles.len() + PER_ROW - 1) / PER_ROW {
+                    v.row("row$row", ui.Box { w: .Hug, h: .Hug, gap: SPACE }) { mut v =>
+                        for i in row * PER_ROW..std.num.min(o.tiles.len(), (row + 1) * PER_ROW) { tile_view(o, i, mut v) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn tile_view(o: Overview, i: u64, mut v: ui.View<Over>) {
+    let l = o.look
+    let t = o.tiles[i].clone()
+    // the screen's own shape, so that one on end stays on end
+    let fit = std.num.min(SHOT_W / t.wide, SHOT_H / t.high)
+    let wide = t.wide * fit
+    let high = t.high * fit
+    let tile = v.style(ui.Style { radius: ROUND, border: .Some(l.text.with_alpha(if t.here { 0.1 } else { 0.0 })), border_w: LINE, ..soft(l, t.here) })
+    let screen = v.style(ui.Style { bg: .Some(l.surface), radius: HALF })
+    let window = v.style(ui.Style { bg: .Some(l.text.with_alpha(0.06)), radius: HALF, border: .Some(l.text.with_alpha(STRONG)), border_w: 1.0 })
+    let name = v.style(ui.Style { color: .Some(l.text), font: small_font(), text_align: .Some(.Center) })
+    let title = small_style(mut v, if t.here { l.text } else { l.muted }, false)
+    v.col("tile${t.id}", ui.Box { w: .Hug, h: .Hug, gap: HALF, pad: ui.Insets.xy(SPACE, SPACE), style: tile }) { mut v =>
+        v.on_click(.Go { id: t.id })
+        v.text_box("title", "Workspace ${t.n}  ·  ${t.monitor}", .Fixed(SHOT_W), .Fixed(17.0), title)
+        v.row("centre", ui.Box { w: .Fixed(SHOT_W), h: .Fixed(SHOT_H), align: .Center, justify: .Center }) { mut v =>
+            v.stack("screen", ui.Box { w: .Fixed(wide), h: .Fixed(high), style: screen }) { mut v =>
+                for n in 0..t.panes.len() {
+                    let p = t.panes[n].clone()
+                    let w = std.num.max(p.w * wide - 2.0, 8.0)
+                    let h = std.num.max(p.h * high - 2.0, 8.0)
+                    v.col("at$n", ui.Box { w: .Fill, h: .Fill, align: .Start, pad: ui.Insets { left: p.x * wide + 1.0, top: p.y * high + 1.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                        v.col("window", ui.Box { w: .Fixed(w), h: .Fixed(h), align: .Center, justify: .Center, style: window }) { mut v =>
+                            let picture = o.pictures.lookup(p.shot) ?? ui.ImageId.none()
+                            if !picture.is_none() {
+                                // each one comes up on its own as it arrives
+                                let seen = std.num.clamp(v.spring("seen${p.shot}", 1.0, SOFT), 0.0, 1.0)
+                                let soft = v.style(ui.Style { opacity: seen })
+                                v.col("soft", ui.Box { w: .Hug, h: .Hug, style: soft }) { mut v => v.image("shot", ui.Size { w: w - 2.0, h: h - 2.0 }, picture) }
+                            } else if w >= 48.0 && h >= 20.0 { v.text_box("name", short(p.name, std.num.max((w / 9.0).to_u64(), 4)), .Fixed(w - 4.0), .Fixed(17.0), name) }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,145 @@
+/// How the tray looks: a box with the icons under the bar, and the menu of a program in its place.
+/// Submenus open there too.
+namespace bar
+
+/// A program in the tray with its picture in the box's window; without one a sign for any app.
+@derive(Eq)
+pub struct TrayKey { key: u64, stamp: u64, art: ui.ImageId }
+
+@derive(Copy, Eq)
+pub enum BoxTap { Begin, Close, Nothing, Press { key: u64, press: TrayPress } }
+
+pub struct TrayBox {
+    look: Look
+    at: f32                     // the bar icon it hangs under
+    px: u64                     // how wide the pictures are, and on the page
+    pt: f32
+    signs: Vec<TrayKey> = []
+    mark: u64 = 0
+    begun: bool = false
+    closing: bool = false
+    got: Vec<(u64, TrayPress)> = []
+}
+
+const BOX_CELL: f32 = 40.0
+const BOX_COLS: u64 = 4
+
+/// A program in the box: a click opens it, the right button its menu.
+fn sign_view(t: TrayKey, l: Look, pt: f32, mut v: ui.View<BoxTap>) {
+    let plate = v.style(soft(l, false))
+    let key = t.key
+    v.row("sign$key", ui.Box { w: .Fixed(BOX_CELL), h: .Fixed(BOX_CELL), align: .Center, justify: .Center, style: plate }) { mut v =>
+        v.on_click(.Press { key: key, press: .Main })
+        if t.art.is_none() { draw_icon(mut v, "icon", "app-window", ICON, l.text) } else { v.image("icon", ui.Size { w: pt, h: pt }, t.art) }
+    }
+    v.on_input() { move e =>
+        match e.kind {
+            .Down { button, .. } => if button == ui.Button.Right { ui.Reply.Send(BoxTap.Press { key: key, press: .Menu }) } else if button == ui.Button.Middle { ui.Reply.Send(BoxTap.Press { key: key, press: .Other }) } else { ui.Reply.Pass }
+            .Wheel { dy, precise, .. } => if dy == 0.0 || precise { ui.Reply.Take } else { ui.Reply.Send(BoxTap.Press { key: key, press: if dy < 0.0 { TrayPress.Up } else { TrayPress.Down } }) }
+            _ => .Pass
+        }
+    }
+}
+
+pub fn draw_box(b: TrayBox, mut v: ui.View<BoxTap>) {
+    let no = ui.Mods {}
+    v.key(ui.KeyIn.F { n: 24 }, no, .Begin)
+    v.key(.Escape, no, .Close)
+    let open = v.spring("open", if b.begun { 1.0 } else { 0.0 }, ui.motion.POP)
+    let panel = v.style(menu_plate(b.look, open, 0.5))
+    let count = b.signs.len()
+    let wide = std.num.clamp(count, 1, BOX_COLS).to_f32() * BOX_CELL + 2.0 * SPACE
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("ground", ui.Box { w: .Fill, h: .Fill }) { mut v => v.on_click(.Close) }
+        v.col("place", ui.Box { w: .Fill, h: .Hug, align: .Start, pad: ui.Insets { left: under(b.at, wide, v.width()), top: HEIGHT + INSET - 16.0 * (1.0 - open), right: EDGE, bottom: 0.0, specified: true } }) { mut v =>
+            v.on_click(.Close)
+            v.col("panel", ui.Box { w: .Fixed(wide), h: .Hug, pad: ui.Insets.xy(SPACE, SPACE), style: panel }) { mut v =>
+                v.on_click(.Nothing)
+                for line in 0..(count + BOX_COLS - 1) / BOX_COLS {
+                    v.row("line$line", ui.Box { w: .Hug, h: .Fixed(BOX_CELL) }) { mut v =>
+                        for i in line * BOX_COLS..std.num.min((line + 1) * BOX_COLS, count) { sign_view(b.signs[i].clone(), b.look, b.pt, mut v) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl ui.App<BoxTap> for TrayBox {
+    fn draw(s: TrayBox, mut v: ui.View<BoxTap>) { draw_box(s, mut v) }
+    fn on(mut s: TrayBox, msg: BoxTap, mut _cmds: ui.Cmds<BoxTap>) {
+        match msg {
+            .Begin => s.begun = true
+            .Close => s.closing = true
+            .Nothing => ()
+            .Press { key, press } => s.got.push((key, press))
+        }
+    }
+}
+
+const TRAY_W: f32 = 264.0
+const TRAY_ROW: f32 = 34.0
+const TRAY_LINE: f32 = 9.0
+
+fn tray_row(m: TrayMenu, row: MenuRow, mut v: ui.View<MenuTap>) {
+    let l = m.look
+    let id = row.id
+    if row.line {
+        v.row("line$id", ui.Box { h: .Fixed(TRAY_LINE), align: .Center }) { mut v => rule("rule", l, .Fill, mut v) }
+        return
+    }
+    let ink = if row.live { l.text } else { l.muted.with_alpha(0.5) }
+    let words = v.style(ui.Style { color: .Some(ink), font: text_font(), text_align: .Some(.Left) })
+    let plate = if row.live { v.style(soft(l, m.here == .Some(id))) } else { v.style(ui.Style {}) }
+    v.row("row$id", ui.Box { h: .Fixed(TRAY_ROW), align: .Center, gap: SPACE, pad: ui.Insets.xy(INSET, 0.0), style: plate }) { mut v =>
+        v.on_click(.Row { id: id })
+        v.text_box("label", row.label, .Fill, .Fixed(20.0), words)
+        if row.sub { draw_icon(mut v, "more", "chevron-right", 16.0, ink) } else if row.picks && row.on { draw_icon(mut v, "on", "check", 16.0, ink) }
+    }
+}
+
+pub fn draw_tray(m: TrayMenu, mut v: ui.View<MenuTap>) {
+    let no = ui.Mods {}
+    v.key(ui.KeyIn.F { n: 24 }, no, .Begin)
+    v.key(.Escape, no, .Close)
+    v.key(.Up, no, .Up)
+    v.key(.Down, no, .Down)
+    v.key(.Enter, no, .Enter)
+    v.key(.Right, no, .Enter)
+    v.key(.Left, no, .Back)
+
+    let l = m.look
+    let open = v.spring("open", if m.begun { 1.0 } else { 0.0 }, ui.motion.POP)
+    let panel = v.style(menu_plate(l, open, 0.5))
+    let rows = m.shown()
+    let high: f32 = 0.0
+    for r in rows { high += if r.line { TRAY_LINE } else { TRAY_ROW } }
+    let most = v.height() - HEIGHT - 4.0 * INSET - (if m.way.is_empty() { 0.0 } else { TRAY_ROW + TRAY_LINE })
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("ground", ui.Box { w: .Fill, h: .Fill }) { mut v => v.on_click(.Close) }
+        v.col("place", ui.Box { w: .Fill, h: .Hug, align: .Start, pad: ui.Insets { left: under(m.at, TRAY_W, v.width()), top: HEIGHT + INSET - 16.0 * (1.0 - open), right: EDGE, bottom: 0.0, specified: true } }) { mut v =>
+            v.on_click(.Close)
+            v.col("panel", ui.Box { w: .Fixed(TRAY_W), h: .Hug, pad: ui.Insets.xy(SPACE, SPACE), style: panel }) { mut v =>
+                v.on_click(.Nothing)
+                if !m.way.is_empty() {
+                    let name = for r in m.rows { if r.id == m.level() { break r.label.clone() } } else { "" }
+                    let title = v.style(ui.Style { color: .Some(l.muted), font: text_font(), text_align: .Some(.Left) })
+                    let plate = v.style(soft(l, false))
+                    v.row("back", ui.Box { h: .Fixed(TRAY_ROW), align: .Center, gap: SPACE, pad: ui.Insets.xy(SPACE, 0.0), style: plate }) { mut v =>
+                        v.on_click(.Back)
+                        draw_icon(mut v, "sign", "chevron-left", 16.0, l.muted)
+                        v.text_box("name", name, .Fill, .Fixed(20.0), title)
+                    }
+                    v.row("under", ui.Box { h: .Fixed(TRAY_LINE), align: .Center }) { mut v => rule("rule", l, .Fill, mut v) }
+                }
+                if high <= most { for r in rows { tray_row(m, r, mut v) } }
+                else { v.scroll("rows${m.level()}", ui.Box { w: .Fill, h: .Fixed(most) }) { mut v => for r in rows { tray_row(m, r, mut v) } } }
+            }
+        }
+    }
+}
+
+impl ui.App<MenuTap> for TrayMenu {
+    fn draw(s: TrayMenu, mut v: ui.View<MenuTap>) { draw_tray(s, mut v) }
+    fn on(mut s: TrayMenu, msg: MenuTap, mut _cmds: ui.Cmds<MenuTap>) { s.press(msg) }
+}

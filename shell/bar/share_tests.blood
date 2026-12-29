@@ -1,0 +1,28 @@
+namespace bar
+
+test "share outputs parsing" {
+    let list = parse_share_outputs("4:DP-1:0:0:2560:1440;8:HDMI-A-1:2560:0:1920:1080;4:DP-1:0:0:2560:1440;", "DP-1")
+    assert list.len() == 2
+    assert list[0] == ShareOutput { name: "DP-1", primary: true }
+    assert list[1] == ShareOutput { name: "HDMI-A-1", primary: false }
+}
+
+test "share windows parsing and hex address" {
+    assert hex_address(0) == "0x0"
+    assert hex_address(255) == "0xff"
+    assert hex_address(9438271625) == "0x232909889"
+    let raw = "7[HC>]foot[HT>]Terminal;1[HE>]255[HA>]8[HC>]firefox[HT>][HE>]16[HA>]"
+    let wins = parse_share_windows(raw)
+    assert wins.len() == 2
+    assert wins[0].id == "7" && wins[0].app == "foot" && wins[0].title == "Terminal;1" && wins[0].address == "0xff"
+    assert wins[1].id == "8" && wins[1].app == "firefox" && wins[1].title == "firefox" && wins[1].address == "0x10"
+}
+
+test "share answer formatting and ask parsing" {
+    assert format_share_answer("screen:DP-1", false) == "/screen:DP-1"
+    assert format_share_answer("window:7", true) == "r/window:7"
+    assert format_share_answer("area", true) == "r/area"
+    assert format_share_answer("", true) == ""
+    assert parse_ask("share /run/user/1000/rice-share-abc/ask") == .Some(Ask.Share { path: "/run/user/1000/rice-share-abc/ask" })
+    assert parse_ask("share /tmp/../etc/passwd") is .None
+}

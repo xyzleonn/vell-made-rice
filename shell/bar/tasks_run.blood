@@ -1,0 +1,222 @@
+/// The programs behind the task manager, and its window.
+namespace bar
+
+const LOAD_EVERY: u64 = 2_000_000_000
+const LOAD_SOON: u64 = 500_000_000       // the second reading: until then CPU use is unknown
+const LOAD_PATIENCE: u64 = 6_000_000_000
+const SMI_PATIENCE: u64 = 1_500_000_000
+
+@derive(std.Json)
+struct RawFrame { address: str = "", class: str = "", pid: i64 = 0 }
+
+/// A file under /proc, whatever bytes it holds.
+fn proc_text(path: str) -> str needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return "" }
+    lossy(raw.view_of())
+}
+
+fn proc_args(pid: u64) -> Vec<str> needs { std.sys.Fs } {
+    let raw = std.sys.Fs.read("/proc/$pid/cmdline") catch { std.sys.IoError { .. } => return [] }
+    for b in mut raw { if b == 0 { b = '\n' } }
+    let out: Vec<str> = []
+    for l in lossy(raw.view_of()).lines() { out.push(l.clone()) }
+    out
+}
+
+/// All that a program prints, if it ends in time.
+fn all_of(move c: std.sys.IoChild) -> str needs { std.sys.Process } {
+    let child = move c
+    let got = std.bytes.Bytes.new()
+    loop {
+        let n = child.read_stdout_within(mut got, SMI_PATIENCE) catch { std.sys.IoError { .. } => break }
+        if n == 0 || got.len() > 1_000_000 { break }
+    }
+    child.abort()
+    lossy(got.view_of())
+}
+
+fn begun_if(wanted: bool, words: Vec<str>) -> Option<std.sys.IoChild> needs { std.sys.Process } {
+    if !wanted { return .None }
+    let child = start(words) catch { std.sys.IoError { .. } => return .None }
+    .Some(child)
+}
+
+fn plain_cell(text: str) -> str { short(text, 80) }
+
+/// One reading, as `read_sample` takes it. Without `full` only what is needed to find an app again.
+fn load_text(full: bool) -> str needs { std.sys.Host } {
+    let me = uid_of_status(small("/proc/self/status")) ?? 0
+    let out = "me\t$me\n"
+    // both start now, so that they work while /proc is read
+    let busy = begun_if(full, ["nvidia-smi", "pmon", "-c", "1", "-s", "um"])
+    let card = begun_if(full, ["nvidia-smi", "--query-gpu=utilization.gpu", "--format=csv,noheader,nounits"])
+    if full {
+        if parse_cpu_times(proc_text("/proc/stat")) is .Some((idle, total)) { out.push("cpu\t$idle\t$total\n") }
+        let all: u64 = 0
+        let free: u64 = 0
+        for l in proc_text("/proc/meminfo").lines() {
+            if l.starts_with("MemTotal:") { all = of_kilobytes(l[9..l.len()].clone()) }
+            if l.starts_with("MemAvailable:") { free = of_kilobytes(l[13..l.len()].clone()) }
+        }
+        out.push("ram\t${if all > free { all - free } else { 0 }}\t$all\n")
+    }
+    let entries = std.sys.Fs.list("/proc") catch { std.sys.IoError { .. } => [] }
+    for e in entries {
+        if e.name.is_empty() || !std.text.is_ascii_digit(e.name.byte(0)) { continue }
+        let .Some(p) = parse_stat(proc_text("/proc/${e.name}/stat")) else { continue }
+        // the kernel's own threads
+        if p.pid == 2 || p.parent == 2 { continue }
+        let .Some(uid) = uid_of_status(proc_text("/proc/${p.pid}/status")) else { continue }
+        if full && uid == me { if parse_pss(proc_text("/proc/${p.pid}/smaps_rollup")) is .Some(n) { p.memory = n } }
+        let group = proc_text("/proc/${p.pid}/cgroup").trim().clone()
+        let service = group.ends_with(".service")
+        let name = proc_name(p.comm, proc_args(p.pid))
+        out.push("p\t${p.pid}\t${p.parent}\t${p.start}\t$uid\t${p.ticks}\t${p.memory}\t${if service { "1" } else { "0" }}\t${plain_cell(p.comm)}\t${plain_cell(name)}\n")
+    }
+    if move busy is .Some(c) { for (pid, sm, fb) in parse_pmon(all_of(move c)) { out.push("g\t$pid\t$sm\t$fb\n") } }
+    if move card is .Some(c) {
+        let line = all_of(move c).trim().clone()
+        if !line.is_empty() && std.text.is_ascii_digit(line.byte(0)) { out.push("gpu\t${whole_big(line.lines()[0].clone())}\n") }
+    }
+    let panes = std.json.decode<Vec<RawFrame>>(ask("j/clients") ?? "") catch { std.json.Bad { .. } => [] }
+    for w in panes { if w.pid > 0 { out.push("w\t${w.pid}\t${w.address}\t${plain_cell(w.class)}\n") } }
+    out.push("end\n")
+    out
+}
+
+/// `rice-shell load [apps]`; with `apps` only which ones run.
+fn print_load(full: bool) -> u8 needs { std.sys.Host } {
+    std.sys.Stdio.write_out(load_text(full)) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+/// Hyprland's order to close the window at `address`, or nothing if that is no address.
+pub fn close_command(address: str) -> str {
+    if window_command(address).is_empty() { return "" }
+    "dispatch hl.dsp.window.close({ window = \"address:$address\" })"
+}
+
+/// `rice-shell end quit|force KEY`. Looks the app up anew: a number may belong to another process by now.
+fn end_app(how: str, key: str) -> u8 needs { std.sys.Host } {
+    if how != "quit" && how != "force" { return 2 }
+    let .Some(s) = read_sample(load_text(false)) else { return 1 }
+    let .Some(goal) = aim(crowds_of(s, read_apps(folders(data_dirs()), languages(locale()))), key, how == "force") else { return 1 }
+    let done = true
+    for w in goal.windows {
+        let command = close_command(w)
+        if command.is_empty() || ask(command) is .None { done = false }
+    }
+    if goal.pids.is_empty() { return if done { 0 } else { 1 } }
+    let cmd = std.sys.command("kill")
+    cmd.args.push(if how == "force" { "-KILL" } else { "-TERM" })
+    cmd.args.push("--")
+    for p in goal.pids { cmd.args.push("$p") }
+    // it fails too if one of them has just ended by itself, so what counts is who is left
+    let _: Option<std.sys.Output> = try std.sys.Process.run(cmd)
+    if how == "quit" { return 0 }
+    for _ in 0..20u64 {
+        let left = false
+        for p in s.procs { if goal.pids.contains(p.pid) { if parse_stat(proc_text("/proc/${p.pid}/stat")) is .Some(n) { if n.start == p.start { left = true } } } }
+        if !left { return 0 }
+        std.sys.Clock.sleep(std.time.millis(50))
+    }
+    1
+}
+
+pub linear struct TasksRun {
+    open: Option<Sheet<Tasks, TaskKey>>
+    load: Option<Worker>
+    due: u64
+    waiting: Vec<Ending>
+    ending: Option<Worker>
+    icons: Icons
+}
+
+/// `icon` is this program's own command.
+pub fn TasksRun.new(move icon: Vec<str>) -> TasksRun needs { std.sys.Env } {
+    TasksRun { open: .None, load: .None, due: 0, waiting: [], ending: .None, icons: Icons.new(icon, data_dirs()) }
+}
+
+pub fn TasksRun.is_open(r: TasksRun) -> bool { r.open is .Some(_) }
+
+/// Opens the panel, or closes it. False if the window cannot open.
+pub fn TasksRun.toggle(mut r: TasksRun, look: Look, apps: Vec<App>) -> bool needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    if r.is_open() { r.shut(); return true }
+    let app = Tasks.new(look, apps)
+    let .Some(sheet) = open_sheet("rice-tasks", move app) else { return false }
+    r.open = .Some(sheet)
+    r.due = 0
+    true
+}
+
+/// What was asked to end goes on ending.
+pub fn TasksRun.shut(mut r: TasksRun) needs { ui.WindowHost, std.sys.Process } {
+    stop_worker(std.mem.replace(mut r.load, .None))
+    r.icons.forget_window()
+    if std.mem.take(mut r.open) is .Some(s) { let gone = s; gone.win.close() }
+}
+
+/// Ends one app after the other. The name of one that would not go.
+fn TasksRun.run_endings(mut r: TasksRun) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let failed: Option<str> = .None
+    if std.mem.replace(mut r.ending, .None) is .Some(w) {
+        let job = w
+        let over = job.child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        let now = std.sys.Clock.now()
+        if over is .None && now - job.since < LOAD_PATIENCE { stop_worker(std.mem.replace(mut r.ending, .Some(move job))); return .None }
+        let Worker { child, asked, .. } = job
+        child.abort()
+        if !(over is .Some(.Code { code: 0 })) { failed = .Some(asked) }
+        r.due = now
+    }
+    if r.waiting.is_empty() { return failed }
+    let .Some(e) = r.waiting.try_remove(0) else { return failed }
+    stop_worker(std.mem.replace(mut r.ending, begin_worker(["/proc/self/exe", "end", if e.force { "force" } else { "quit" }, e.key.clone()], e.name)))
+    failed
+}
+
+/// One turn of the loop.
+pub fn TasksRun.round(mut r: TasksRun, look: Look) needs { ui.WindowHost, std.sys.Host } {
+    let failed = r.run_endings()
+    let .Some(open) = std.mem.take(mut r.open) else {
+        // the launcher ends apps too
+        if failed is .Some(name) { tell_user("${short(name, 24)} could not be ended") }
+        return
+    }
+    let s = open
+    let now = std.sys.Clock.now()
+    if s.app.tick(now) { s.scene.invalidate() }
+    if failed is .Some(name) { s.app.told = "${short(name, 24)} could not be ended"; s.app.told_at = now; s.scene.invalidate() }
+    if std.mem.replace(mut r.load, .None) is .Some(w) {
+        let job = w
+        let more = read_now(mut job.child, mut job.got)
+        if more && now - job.since < LOAD_PATIENCE { stop_worker(std.mem.replace(mut r.load, .Some(move job))) } else {
+            let Worker { child, asked: _, since: _, got } = job
+            child.abort()
+            s.app.take(got.to_str() catch { Malformed { .. } => "" })
+            r.due = now + if s.app.measured { LOAD_EVERY } else { LOAD_SOON }
+            s.scene.invalidate()
+        }
+    } else if now >= r.due {
+        stop_worker(std.mem.replace(mut r.load, begin_worker(["/proc/self/exe", "load"], "")))
+        r.due = now + LOAD_EVERY
+    }
+    if beat(mut s.app.blink, s.keyed, now) { s.scene.invalidate() }
+    if s.app.look != look { s.app.look = look; s.scene.invalidate() }
+    if s.app.set_height(s.scene.vp().h) { s.scene.invalidate() }
+    for i in s.app.top..std.num.min(s.app.top + s.app.shown(), s.app.list.len()) { r.icons.want(s.app.list[i].icon) }
+    if r.icons.collect(mut s.win) { s.app.icons = r.icons.ids.clone(); s.scene.invalidate() }
+    let alive = s.round(10)
+    for e in std.mem.take(mut s.app.todo) { r.waiting.push(e.clone()) }
+    let closing = !alive || s.app.closing
+    r.open = .Some(s)
+    if closing { r.shut() }
+}
+
+pub fn TasksRun.close(move r: TasksRun) needs { ui.WindowHost, std.sys.Process } {
+    r.shut()
+    let TasksRun { load, ending, icons, .. } = move r
+    stop_worker(move load)
+    stop_worker(move ending)
+    icons.close()
+}

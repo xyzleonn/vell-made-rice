@@ -1,0 +1,125 @@
+/// Screen-sharing picker UI: monitors, open windows, region button, and "remember" toggle.
+namespace bar
+
+const SHARE_W: f32 = 856.0
+const SHARE_CARD_W: f32 = 264.0
+const SHARE_SHOT_W: f32 = 244.0
+const SHARE_SHOT_H: f32 = 136.0
+const SHARE_ROW: u64 = 3
+const SHARE_MARK: f32 = 18.0
+
+fn share_button(l: Look, key: str, label: str, icon: str, move msg: ShareTap, mut v: ui.View<ShareTap>) {
+    let style = v.style(ui.Style { bg: .Some(l.text.with_alpha(HOVER)), radius: ROUND, hover_bg: .Some(l.text.with_alpha(PICKED)), pressed_opacity: .Some(0.6) })
+    let words = small_style(mut v, l.text, false)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(CONTROL), align: .Center, gap: HALF, pad: ui.Insets.xy(INSET, 0.0), style: style }) { mut v =>
+        v.on_click(move msg)
+        if !icon.is_empty() { draw_icon(mut v, "icon", icon, ICON, l.text) }
+        v.text("label", label, words)
+    }
+}
+
+fn share_output_card(s: ShareModel, o: ShareOutput, mut v: ui.View<ShareTap>) {
+    let l = s.look
+    let card = v.style(ui.Style { bg: .Some(l.text.with_alpha(HOVER)), radius: ROUND, border: .Some(l.text.with_alpha(HAIR)), border_w: LINE, hover_bg: .Some(l.text.with_alpha(PICKED)), pressed_opacity: .Some(0.6) })
+    let preview = v.style(ui.Style { bg: .Some(l.surface), radius: HALF })
+    let label = small_style(mut v, l.text, false)
+    let picture = s.pictures.lookup("out:${o.name}") ?? ui.ImageId.none()
+    let title = if o.primary { "${o.name}  ·  main monitor" } else { o.name.clone() }
+    v.col("out_${o.name}", ui.Box { w: .Fixed(SHARE_CARD_W), h: .Hug, gap: SPACE, pad: ui.Insets.xy(10.0, 10.0), style: card }) { mut v =>
+        v.on_click(.Pick { what: "screen:${o.name}" })
+        v.col("shot", ui.Box { w: .Fixed(SHARE_SHOT_W), h: .Fixed(SHARE_SHOT_H), align: .Center, justify: .Center, style: preview }) { mut v =>
+            if !picture.is_none() { v.image("img", ui.Size { w: SHARE_SHOT_W, h: SHARE_SHOT_H }, picture) }
+            else { draw_icon(mut v, "mon", "monitor", 36.0, l.muted) }
+        }
+        v.row("foot", ui.Box { w: .Fixed(SHARE_SHOT_W), h: .Fixed(20.0), align: .Center, gap: HALF }) { mut v =>
+            draw_icon(mut v, "sign", "monitor", ICON, l.muted)
+            v.text_box("name", short(title, 30), .Fill, .Fixed(18.0), label)
+        }
+    }
+}
+
+fn share_window_card(s: ShareModel, w: ShareWin, mut v: ui.View<ShareTap>) {
+    let l = s.look
+    let card = v.style(ui.Style { bg: .Some(l.text.with_alpha(HOVER)), radius: ROUND, border: .Some(l.text.with_alpha(HAIR)), border_w: LINE, hover_bg: .Some(l.text.with_alpha(PICKED)), pressed_opacity: .Some(0.6) })
+    let preview = v.style(ui.Style { bg: .Some(l.surface), radius: HALF })
+    let label = small_style(mut v, l.text, false)
+    let picture = if w.shot.is_empty() { ui.ImageId.none() } else { s.pictures.lookup(w.shot) ?? ui.ImageId.none() }
+    let icon = if w.icon.is_empty() { ui.ImageId.none() } else { s.icons.lookup(w.icon) ?? ui.ImageId.none() }
+    v.col("win_${w.id}", ui.Box { w: .Fixed(SHARE_CARD_W), h: .Hug, gap: SPACE, pad: ui.Insets.xy(10.0, 10.0), style: card }) { mut v =>
+        v.on_click(.Pick { what: "window:${w.id}" })
+        v.col("shot", ui.Box { w: .Fixed(SHARE_SHOT_W), h: .Fixed(SHARE_SHOT_H), align: .Center, justify: .Center, style: preview }) { mut v =>
+            if !picture.is_none() { v.image("img", ui.Size { w: SHARE_SHOT_W, h: SHARE_SHOT_H }, picture) }
+            else if !icon.is_none() { v.image("big", ui.Size { w: 48.0, h: 48.0 }, icon) }
+            else { draw_icon(mut v, "app", "app-window", 36.0, l.muted) }
+        }
+        v.row("foot", ui.Box { w: .Fixed(SHARE_SHOT_W), h: .Fixed(20.0), align: .Center, gap: HALF }) { mut v =>
+            if !icon.is_none() { v.image("mark", ui.Size { w: SHARE_MARK, h: SHARE_MARK }, icon) }
+            else { draw_icon(mut v, "mark", "app-window", ICON, l.muted) }
+            v.text_box("title", short(w.title, 28), .Fill, .Fixed(18.0), label)
+        }
+    }
+}
+
+pub fn draw_share(s: ShareModel, mut v: ui.View<ShareTap>) {
+    let no = ui.Mods {}
+    v.key(ui.KeyIn.F { n: 24 }, no, .Begin)
+    v.key(.Escape, no, .Cancel)
+
+    let l = s.look
+    let open = v.spring("open", if s.begun { 1.0 } else { 0.0 }, ui.motion.POP)
+    let shade = v.style(ui.Style { bg: .Some(rgb(0x000000).with_alpha(0.45 * std.num.clamp(open, 0.0, 1.0))) })
+    let panel = v.style(dialog_plate(l, open, 0.5))
+    let head = v.style(ui.Style { color: .Some(l.text), font: ui.Font { size_pt: BAR_PT, face: TEXT_FACE, explicit_face: true }, text_align: .Some(.Left) })
+    let quiet = small_style(mut v, l.muted, false)
+    let text = words_style(mut v, l.text)
+    let pill = v.style(ui.Style { bg: .Some(if s.remember { l.primary } else { l.text.with_alpha(PICKED) }), radius: 10.0 })
+    let knob = v.style(ui.Style { bg: .Some(if s.remember { l.ink } else { l.text }), radius: 7.0 })
+    let footer_row = v.style(ui.Style { bg: .Some(l.text.with_alpha(0.02)), radius: ROUND, hover_bg: .Some(l.text.with_alpha(HOVER)) })
+
+    v.stack("all", ui.Box { w: .Fill, h: .Fill, style: shade }) { mut v =>
+        v.col("ground", ui.Box { w: .Fill, h: .Fill }) { mut v => v.on_click(.Cancel) }
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.on_click(.Cancel)
+            v.col("panel", ui.Box { w: .Fixed(SHARE_W), h: .Hug, max_h: 660.0, gap: INSET, pad: ui.Insets.xy(20.0, 20.0), style: panel }) { mut v =>
+                v.on_click(.Nothing)
+                v.row("head", ui.Box { h: .Fixed(CONTROL), align: .Center, gap: SPACE }) { mut v =>
+                    v.text_box("title", "Share your screen", .Fill, .Fixed(22.0), head)
+                    share_button(l, "area", "Pick an area", "camera", .Pick { what: "area" }, mut v)
+                    share_button(l, "cancel", "Cancel", "", .Cancel, mut v)
+                }
+                v.scroll("body", ui.Box { w: .Fill, h: .Hug, max_h: 510.0, gap: INSET }) { mut v =>
+                    if !s.outputs.is_empty() {
+                        v.text_box("mon_head", "Monitors", .Fill, .Fixed(18.0), quiet)
+                        for row in 0..(s.outputs.len() + SHARE_ROW - 1) / SHARE_ROW {
+                            v.row("mrow$row", ui.Box { w: .Hug, h: .Hug, gap: SPACE }) { mut v =>
+                                for i in row * SHARE_ROW..std.num.min(s.outputs.len(), (row + 1) * SHARE_ROW) {
+                                    share_output_card(s, s.outputs[i].clone(), mut v)
+                                }
+                            }
+                        }
+                    }
+                    if !s.windows.is_empty() {
+                        v.text_box("win_head", "Windows", .Fill, .Fixed(18.0), quiet)
+                        for row in 0..(s.windows.len() + SHARE_ROW - 1) / SHARE_ROW {
+                            v.row("wrow$row", ui.Box { w: .Hug, h: .Hug, gap: SPACE }) { mut v =>
+                                for i in row * SHARE_ROW..std.num.min(s.windows.len(), (row + 1) * SHARE_ROW) {
+                                    share_window_card(s, s.windows[i].clone(), mut v)
+                                }
+                            }
+                        }
+                    }
+                }
+                v.row("remember", ui.Box { h: .Fixed(44.0), align: .Center, gap: INSET, pad: ui.Insets.xy(INSET, 0.0), style: footer_row }) { mut v =>
+                    v.on_click(.ToggleRemember)
+                    v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.text_box("label", "Remember for this app", .Fill, .Fixed(18.0), text)
+                        v.text_box("hint", "It may share the same thing again without asking.", .Fill, .Fixed(16.0), quiet)
+                    }
+                    v.row("switch", ui.Box { w: .Fixed(36.0), h: .Fixed(20.0), align: .Center, justify: if s.remember { .End } else { .Start }, pad: ui.Insets.xy(3.0, 0.0), style: pill }) { mut v =>
+                        v.row("knob", ui.Box { w: .Fixed(14.0), h: .Fixed(14.0), style: knob }) { mut _v => }
+                    }
+                }
+            }
+        }
+    }
+}

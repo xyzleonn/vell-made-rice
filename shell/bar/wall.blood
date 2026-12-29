@@ -1,0 +1,328 @@
+/// The wallpaper: a window behind everything on each monitor. Which picture that is stands in
+/// settings.json, so whoever changes it there changes it here.
+namespace bar
+
+/// The new picture comes in over the old one, with optional live Blood desktop widgets on top.
+struct Canvas {
+    front: ui.ImageId
+    back: ui.ImageId
+    serial: u64
+    lit: bool
+    look: Look
+    layout: WidgetLayout
+    data: WidgetData
+    got: Vec<WallMsg>
+}
+
+const APPEAR: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.9, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.9, bounce: 0.0 } }
+/// By then it has come in, and the old one can go.
+const APPEARED_NS: u64 = 2_500_000_000
+
+impl ui.App<WallMsg> for Canvas {
+    fn draw(s: Canvas, mut v: ui.View<WallMsg>) {
+        let size = ui.Size { w: v.width(), h: v.height() }
+        let on = v.spring("in-${s.serial}", if s.lit { 1.0 } else { 0.0 }, APPEAR)
+        let fresh = v.style(ui.Style { opacity: std.num.clamp(on, 0.0, 1.0) })
+        let black = v.style(ui.Style { bg: .Some(rgb(0x000000)) })
+        v.stack("all", ui.Box { w: .Fill, h: .Fill, style: black }) { mut v =>
+            if !s.back.is_none() { v.image("back", size, s.back) }
+            if !s.front.is_none() { v.image_styled("front", size, s.front, fresh) }
+            draw_desktop_widgets(s.layout, s.look, s.data, HEIGHT + 16.0, mut v)
+        }
+    }
+    fn on(mut s: Canvas, msg: WallMsg, mut _cmds: ui.Cmds<WallMsg>) { if msg != .Nothing { s.got.push(msg) } }
+}
+
+/// `has` is the picture that it shows or could not show: path, width and height.
+struct Paper { monitor: str, win: ui.Window, scene: ui.Scene<WallMsg>, canvas: Canvas, has: str, path: str, since: u64 }
+
+pub linear struct Walls { papers: Vec<Paper>, job: Option<Worker>, chance: Option<Worker>, mark: i64, looked: u64, tries: u64, known: str }
+
+/// Where nothing was chosen.
+const FIRST_WALL: str = "Pictures/Wallpapers/blood.png"
+const WALL_LOOK_NS: u64 = 250_000_000
+/// A picture that takes longer to read is not shown.
+const PAPER_PATIENCE: u64 = 20_000_000_000
+
+pub fn Walls.new() -> Walls { Walls { papers: [], job: .None, chance: .None, mark: 0, looked: 0, tries: 0, known: "" } }
+
+/// The picture of this monitor: its own, else the one of the main monitor, else any. Empty if there is none.
+pub fn wall_of(settings: str, monitor: str) -> str {
+    let saved = std.json.decode<RiceSettings>(settings) catch { std.json.Bad { .. } => return "" }
+    if saved.wallpapers.lookup(monitor) is .Some(own) { return own }
+    if saved.wallpapers.lookup(saved.primary) is .Some(main) { return main }
+    for name in saved.wallpapers.keys_view() { return saved.wallpapers.lookup(name) ?? "" }
+    ""
+}
+
+/// The settings with `path` on `monitor`, or on every one if that is empty. The others keep theirs.
+pub fn with_wall(settings: str, monitors: Vec<str>, path: str, monitor: str) -> Option<str> {
+    let parts: Vec<str> = []
+    for name in monitors {
+        let at = if monitor.is_empty() || name == monitor { path.clone() } else { wall_of(settings, name) }
+        if at.is_empty() { continue }
+        parts.push("${std.json.encode(name.clone())}: ${std.json.encode(at)}")
+    }
+    let .Some(one) = with_key(settings, "wallpapers", "{ ${std.text.join(parts, ", ")} }") else { return .None }
+    with_key(one, "themeWallpaper", "false")
+}
+
+/// Saves the choice. The picture of the main monitor also gives every app its colors.
+fn choose_wall(monitors: Vec<str>, path: str, monitor: str) needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let old = small(settings_path())
+    let .Some(text) = with_wall(old, monitors, path, monitor) else { return }
+    std.sys.Fs.write(settings_path(), std.bytes.of_str(text)) catch { std.sys.IoError { .. } => return }
+    let primary = read_saved().primary
+    if monitor.is_empty() || primary.is_empty() || monitor == primary { launch([home(".config/hypr/scripts/recolor"), path.clone()]) }
+}
+
+/// Any picture but the one that is there.
+pub fn Walls.surprise(mut w: Walls) needs { std.sys.Process, std.sys.Clock } {
+    stop_worker(std.mem.replace(mut w.chance, begin_worker(["sh", "-c", FIND_WALLS], "")))
+}
+
+/// Opens the wallpaper on the output with this number, as `open_bar` does.
+fn open_paper(mut w: World, output: u32) -> Option<Paper> needs { ui.WindowHost, ui.WaylandHost, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let name = "rice-wallpaper-$output-${w.serial}"
+    w.serial += 1
+    let win = ui.Window.open_layer(1280.0, 800.0, name, .Dark, .FloatingPanel {}, ui.WaylandOptions {
+        r#layer: .Some(.Background), top: .Some(0), left: .Some(0), right: .Some(0), bottom: .Some(0)
+        exclusive_zone: -1, keyboard: .None, output: .Some(output)
+    })
+    if !win.is_open() { return .None }
+    let _ = win.font(TEXT_FACE, "Inter", 2)
+    let none = ui.ImageId.none()
+    let p = Paper { monitor: "", win: win, scene: ui.Scene.new<WallMsg>(1280.0, 800.0), canvas: Canvas { front: none, back: none, serial: 0, lit: false, look: w.look, layout: .Auto, data: WidgetData {}, got: [] }, has: "", path: "", since: 0 }
+    for _ in 0..40u64 {
+        if ask("j/layers") is .Some(layers) && layer_monitor(layers, name, w.pid) is .Some(monitor) { p.monitor = monitor; return .Some(p) }
+        if !p.round(25) { break }
+    }
+    p.win.close()
+    .None
+}
+
+fn Paper.round(mut p: Paper, wait_ms: u64) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    if p.scene.wants_frame() { p.scene.input(mut p.canvas, ui.Input.Tick { now_ns: std.sys.Clock.now() }) }
+    let kind = p.scene.step_host(p.canvas, mut p.win)
+    if !(kind is .Idle) || p.win.has_pending_submit() {
+        let _ = p.win.present(mut p.scene, kind, p.scene.wants_frame())
+        if !p.canvas.lit && !p.canvas.front.is_none() {
+            p.canvas.lit = true
+            p.scene.input(mut p.canvas, ui.Input.Tick { now_ns: std.sys.Clock.now() })
+            p.scene.invalidate()
+        }
+    }
+    let events: Vec<ui.engine.HostEvent> = Vec.filled(8, EMPTY_EVENT)
+    p.win.poll_inputs(wait_ms, mut events, mut p.scene, mut p.canvas, ui.OutlineText {})
+}
+
+pub fn Walls.wants_frame(a: Walls) -> bool {
+    for p in a.papers { if p.scene.wants_frame() { return true } }
+    false
+}
+
+pub fn Walls.has_widgets(a: Walls) -> bool {
+    for p in a.papers { if p.canvas.layout != .Off { return true } }
+    false
+}
+
+fn papered(papers: Vec<Paper>, name: str) -> bool {
+    for p in papers { if p.monitor == name { return true } }
+    false
+}
+
+/// A wallpaper for every monitor that has none.
+pub fn Walls.cover(mut a: Walls, mut w: World) needs { ui.WindowHost, ui.WaylandHost, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let now = std.text.join(names(w.monitors), "\n")
+    if now != a.known { a.known = now; a.tries = 0; a.mark = 0 }
+    if a.tries >= TRIES { return }
+    let counted = false
+    for output in 0..w.monitors.len() {
+        let missing = false
+        for m in w.monitors { if !papered(a.papers, m.name) { missing = true } }
+        if !missing { return }
+        if !counted { counted = true; a.tries += 1 }
+        let .Some(p) = open_paper(mut w, output.to_u32()) else { continue }
+        if papered(a.papers, p.monitor) { p.win.close() } else { a.papers.push(move p); a.mark = 0 }
+    }
+}
+
+/// The file that a picture's pixels pass through.
+fn paper_file() -> str needs { std.sys.Env } { "${std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"}/rice-paper" }
+
+/// One turn of the loop. Nothing here waits. Returns any widget clicks to handle.
+pub fn Walls.round(mut a: Walls, look: Look, data: WidgetData) -> Vec<WallMsg> needs { ui.WindowHost, std.sys.Host } {
+    let actions: Vec<WallMsg> = []
+    let now = std.sys.Clock.now()
+    if now - a.looked >= WALL_LOOK_NS {
+        a.looked = now
+        let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(settings_path())) catch { std.sys.IoError { .. } => return actions }
+        if s.modified.ns != a.mark {
+            let text = small(settings_path())
+            // empty for a moment while somebody writes it
+            if !text.is_empty() {
+                a.mark = s.modified.ns
+                for p in mut a.papers {
+                    let path = wall_of(text, p.monitor)
+                    p.path = if path.is_empty() { home(FIRST_WALL) } else { path }
+                    let layout = widget_layout_of(text, p.monitor)
+                    if p.canvas.layout != layout { p.canvas.layout = layout; p.scene.invalidate() }
+                }
+            }
+        }
+    }
+    if finished(mut a.chance) is .Some(text) && !a.papers.is_empty() {
+        let others: Vec<str> = []
+        for path in read_walls(text) { if !shows(a.papers, path) { others.push(path.clone()) } }
+        let on: Vec<str> = []
+        for p in a.papers { on.push(p.monitor.clone()) }
+        if !others.is_empty() { choose_wall(on, others[now / 1000 % others.len()], focused_output() ?? "") }
+    }
+    a.take_picture(now)
+    if a.job is .None {
+        for p in mut a.papers {
+            let px = p.win.pixel_size()
+            if p.path.is_empty() || px.w == 0u32 || px.h == 0u32 { continue }
+            let wanted = "${p.path}\n${px.w}\n${px.h}"
+            if wanted == p.has || !p.canvas.back.is_none() { continue }
+            p.has = wanted.clone()
+            stop_worker(std.mem.replace(mut a.job, begin_worker(["/proc/self/exe", "paper", p.path.clone(), "${px.w}", "${px.h}", paper_file()], "${p.monitor}\n${px.w}\n${px.h}")))
+            break
+        }
+    }
+    let kept: Vec<Paper> = []
+    let round = std.mem.take(mut a.papers)
+    while !round.is_empty() {
+        let .Some(p) = round.try_remove(0) else { break }
+        if p.canvas.layout != .Off && (p.canvas.look != look || p.canvas.data != data) {
+            p.canvas.look = look
+            p.canvas.data = data.clone()
+            p.scene.invalidate()
+        }
+        if !p.canvas.back.is_none() && now - p.since > APPEARED_NS {
+            p.win.release_image(p.canvas.back)
+            p.canvas.back = ui.ImageId.none()
+            p.scene.invalidate()
+        }
+        if p.round(0) {
+            for msg in std.mem.take(mut p.canvas.got) { actions.push(msg) }
+            kept.push(move p)
+        } else { p.win.close(); a.tries = 0 }
+    }
+    a.papers = kept
+    actions
+}
+
+fn shows(all: Vec<Paper>, path: str) -> bool {
+    for p in all { if p.path == path { return true } }
+    false
+}
+
+/// Puts up the picture that has been read.
+fn Walls.take_picture(mut a: Walls, now: u64) needs { ui.WindowHost, std.sys.Host } {
+    let .Some(w) = std.mem.replace(mut a.job, .None) else { return }
+    let one = w
+    if read_now(mut one.child, mut one.got) {
+        if now - one.since < PAPER_PATIENCE { stop_worker(std.mem.replace(mut a.job, .Some(move one))); return }
+    }
+    let Worker { child, asked, since: _, got } = move one
+    child.abort()
+    if (got.to_str() catch { Malformed { .. } => "" }) != "ok\n" { return }
+    let pixels = std.sys.Fs.read(paper_file()) catch { std.sys.IoError { .. } => return }
+    std.sys.Fs.remove(paper_file()) catch { std.sys.IoError { .. } => () }
+    let for_ = asked.split("\n")
+    let (wide, high) = (whole_big(for_[1].clone()), whole_big(for_[2].clone()))
+    if pixels.len() != wide * high * 4 { return }
+    for p in mut a.papers {
+        if p.monitor != for_[0] { continue }
+        let id = p.win.upload_image(pixels.view_of(), wide, high)
+        if id.is_none() { return }
+        p.canvas.back = p.canvas.front
+        p.canvas.front = id
+        p.canvas.serial += 1
+        p.canvas.lit = false
+        p.since = now
+        p.scene.invalidate()
+    }
+}
+
+pub fn Walls.close(move a: Walls) needs { ui.WindowHost, std.sys.Process } {
+    let Walls { papers, job, chance, .. } = move a
+    for p in mut papers { p.win.close() }
+    stop_worker(move job)
+    stop_worker(move chance)
+}
+
+/// How much of each source pixel falls on a target pixel, in 1/256: the first one, and the shares.
+fn shares(at: u64, start: u64, len: u64, target: u64) -> (u64, Vec<u64>) {
+    // all in units of 1/target of a source pixel
+    let from = start * target + at * len
+    let to = from + len
+    let first = from / target
+    let out: Vec<u64> = []
+    let n = first
+    while n * target < to {
+        let low = std.num.max(from, n * target)
+        let high = std.num.min(to, (n + 1) * target)
+        out.push(high - low)
+        n += 1
+    }
+    (first, out)
+}
+
+/// The middle of a picture, cut to the shape of `wide` x `high` and made that large. RGBA.
+pub fn cut_to(pixels: [u8], w: u64, h: u64, wide: u64, high: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(wide * high * 4, 255u8)
+    if w == 0 || h == 0 || wide == 0 || high == 0 || pixels.len() < w * h * 4 { return out }
+    let wider = w * high > h * wide
+    let cw = std.num.max(if wider { h * wide / high } else { w }, 1)
+    let ch = std.num.max(if wider { h } else { w * high / wide }, 1)
+    let x0 = (w - cw) / 2
+    let y0 = (h - ch) / 2
+    if cw == wide && ch == high {
+        for y in 0..high {
+            for x in 0..wide {
+                let at = ((y0 + y) * w + x0 + x) * 4
+                let to = (y * wide + x) * 4
+                for c in 0..3u64 { out[to + c] = pixels[at + c] }
+            }
+        }
+        return out
+    }
+    let columns: Vec<(u64, Vec<u64>)> = []
+    for x in 0..wide { columns.push(shares(x, x0, cw, wide)) }
+    let line: Vec<u64> = Vec.filled(wide * 3, 0)
+    for y in 0..high {
+        for i in 0..line.len() { line[i] = 0 }
+        let (top, rows) = shares(y, y0, ch, high)
+        for r in 0..rows.len() {
+            let sy = top + r
+            if sy >= h { break }
+            for x in 0..wide {
+                let first = columns[x].0
+                for n in 0..columns[x].1.len() {
+                    if first + n >= w { break }
+                    let share = columns[x].1[n] * rows[r]
+                    let at = (sy * w + first + n) * 4
+                    for c in 0..3u64 { line[x * 3 + c] += pixels[at + c].to_u64() * share }
+                }
+            }
+        }
+        let all = cw * ch
+        for x in 0..wide { for c in 0..3u64 { out[(y * wide + x) * 4 + c] = std.num.min((line[x * 3 + c] + all / 2) / all, 255).to_u8() } }
+    }
+    out
+}
+
+/// `rice-shell paper PATH WIDTH HEIGHT FILE`: writes the pixels to FILE and says `ok`. A process of its
+/// own, so that neither a broken picture nor its memory stays with the shell.
+fn print_paper(path: str, wide: u64, high: u64, to: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    if wide == 0 || high == 0 || wide > 16384 || high > 16384 { return 2 }
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return 1 }
+    if !(s.kind is .File) || s.len > WALL_BYTES { return 1 }
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 1 }
+    let p = image.decode(raw, image.Caps { max_pixels: WALL_PIXELS }) catch { _ => return 1 }
+    std.sys.Fs.write(to, cut_to(p.pixels, p.w.to_u64(), p.h.to_u64(), wide, high)) catch { std.sys.IoError { .. } => return 1 }
+    std.sys.Stdio.write_out("ok\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}

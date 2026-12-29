@@ -1,0 +1,201 @@
+namespace bar
+
+test "volume" {
+    assert parse_sound("Volume: 0.45 [MUTED]\n") == Option.Some(Sound { percent: 45, muted: true })
+    assert parse_sound("Volume: 1.20\n") == Option.Some(Sound { percent: 120, muted: false })
+    assert parse_sound("Volume: 0.29\n") == Option.Some(Sound { percent: 29, muted: false })
+    assert parse_sound("") is .None
+    assert parse_sound("Object '@DEFAULT_AUDIO_SINK@' not found\n") is .None
+}
+
+test "network" {
+    assert parse_net("wifi:connected:Home\nethernet:connected:Wired 1\nloopback:unmanaged:\n") == Option.Some(Net.Wired)
+    assert parse_net("ethernet:unavailable:\nwifi:connected:My\\:Net\n") == Option.Some(Net.Wifi { name: "My:Net" })
+    assert parse_net("wifi:disconnected:\nbridge:connected (externally):docker0\n") == Option.Some(Net.Off)
+    assert parse_net("wifi:connecting (getting IP configuration):Home\n") == Option.Some(Net.Off)
+    assert parse_net("") is .None
+}
+
+test "bluetooth" {
+    assert parse_bluetooth("Controller 00:11 pc [default]\n\tPowered: yes\nDevice 22:33 Headphones\nDevice 44:55 Mouse\n") == Option.Some(Bluetooth { on: true, devices: 2 })
+    assert parse_bluetooth("Controller 00:11 pc [default]\n\tPowered: no\n") == Option.Some(Bluetooth { on: false, devices: 0 })
+    assert parse_bluetooth("No default controller available\n") is .None
+}
+
+test "battery" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rice-power")?
+        defer { dir.close() catch { std.sys.IoError { .. } => () } }
+        let root = dir.path().clone()
+        assert read_battery("$root/none") is .None
+        std.sys.Fs.make_dir_all("$root/hidpp_0")?
+        std.sys.write_text("$root/hidpp_0/type", "Battery\n")?
+        std.sys.write_text("$root/hidpp_0/scope", "Device\n")?
+        std.sys.write_text("$root/hidpp_0/capacity", "50\n")?
+        std.sys.Fs.make_dir_all("$root/AC")?
+        std.sys.write_text("$root/AC/type", "Mains\n")?
+        assert read_battery(root) is .None
+        std.sys.Fs.make_dir_all("$root/BAT0")?
+        std.sys.write_text("$root/BAT0/type", "Battery\n")?
+        std.sys.write_text("$root/BAT0/capacity", "80\n")?
+        std.sys.write_text("$root/BAT0/status", "Charging\n")?
+        assert read_battery(root) == Option.Some(Battery { percent: 80, charging: true })
+        std.sys.write_text("$root/BAT0/status", "Discharging\n")?
+        assert read_battery(root) == Option.Some(Battery { percent: 80, charging: false })
+    }
+}
+
+fn fake(sound: Vec<str>) -> Commands {
+    Commands { sound: sound.clone(), net: ["echo", "ethernet:connected:Wired 1"], bluetooth: ["rice-no-such-program"] }
+}
+
+test "answers arrive without waiting" {
+    provide { std.sys.Host } {
+        let t = Tools.new(fake(["sleep", "30"]))
+        defer { t.close() }
+        let s = Status { sound: .Some(Sound { percent: 5, muted: false }), bluetooth: .Some(Bluetooth { on: true, devices: 1 }) }
+        let began = std.sys.Clock.now()
+        let slowest: u64 = 0
+        t.ask(.Sound)
+        t.ask(.Net)
+        t.ask(.Bluetooth)
+        assert std.sys.Clock.now() - began < 200_000_000
+        while std.sys.Clock.now() - began < 4_000_000_000 {
+            let a = std.sys.Clock.now()
+            let _ = t.collect(mut s)
+            slowest = std.num.max(slowest, std.sys.Clock.now() - a)
+            std.sys.Clock.sleep(std.time.millis(20))
+        }
+        assert s.net == Option.Some(Net.Wired)
+        assert s.bluetooth is .None
+        assert s.sound is .None
+        assert slowest < 50_000_000
+        assert t.jobs.len_linear() == 0
+    }
+}
+
+test "asking again while it runs asks once more afterwards" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rice-again")?
+        defer { dir.close() catch { std.sys.IoError { .. } => () } }
+        let log = dir.join("log")?
+        let t = Tools.new(fake(["sh", "-c", "echo x >> $log; sleep 0.2; echo Volume: 0.10"]))
+        defer { t.close() }
+        let s = Status {}
+        for _ in 0..5u64 { t.ask(.Sound) }
+        for _ in 0..50u64 { let _ = t.collect(mut s); std.sys.Clock.sleep(std.time.millis(20)) }
+        assert std.sys.Fs.read_text(log)? == "x\nx\n"
+        assert s.sound == Option.Some(Sound { percent: 10, muted: false })
+        assert !t.collect(mut s)
+    }
+}
+
+test "a watcher reports lines and starts again" {
+    provide { std.sys.Host } {
+        let w = Watcher.new(["sh", "-c", "echo change; sleep 30"])
+        defer { w.close() }
+        let seen: u64 = 0
+        for _ in 0..25u64 { if w.changed() { seen += 1 }; std.sys.Clock.sleep(std.time.millis(20)) }
+        assert seen == 1
+        let gone = Watcher.new(["rice-no-such-program"])
+        defer { gone.close() }
+        for _ in 0..5u64 { assert !gone.changed() }
+    }
+}
+
+test "an action does not wait and reads the sound afterwards" {
+    provide { std.sys.Host } {
+        let t = Tools.new(fake(["echo", "Volume: 0.33"]))
+        defer { t.close() }
+        let s = Status {}
+        assert t.act(["sleep", "0.2"])
+        assert !t.act(["sleep", "0.2"])
+        for _ in 0..30u64 { let _ = t.collect(mut s); std.sys.Clock.sleep(std.time.millis(20)) }
+        assert s.sound == Option.Some(Sound { percent: 33, muted: false })
+        assert t.act(["true"])
+    }
+}
+
+test "a watcher that ended says so when it runs again" {
+    provide { std.sys.Host } {
+        let w = Watcher.new(["true"])
+        defer { w.close() }
+        assert !w.changed()
+        std.sys.Clock.sleep(std.time.millis(100))
+        assert !w.changed()
+        w.next = 0
+        assert w.changed()
+    }
+}
+
+test "a watcher can leave lines alone" {
+    provide { std.sys.Host } {
+        let w = Watcher.only(["sh", "-c", "echo \"Event 'new' on client #1\"; echo \"Event 'change' on sink-input #2\"; sleep 0.3; echo \"Event 'change' on sink #0\"; sleep 30"], ["on sink #", "on server"])
+        defer { w.close() }
+        let seen: u64 = 0
+        let early: u64 = 0
+        for i in 0..40u64 { if w.changed() { seen += 1; if i < 8 { early += 1 } }; std.sys.Clock.sleep(std.time.millis(20)) }
+        assert seen == 1 && early == 0
+    }
+}
+
+test "the feed of the left side" {
+    let s = Status {}
+    read_feed("Playing\nSong\nBand\n~\n[{\"id\":3},{\"id\":2}]\n~\n[{\"id\":1},{\"id\":4}]\n~\n4\n~\n~\n", mut s)
+    assert s.media == .Some(Media { title: "Song", artist: "Band", playing: true, art: "" })
+    assert s.notes == 3
+    read_feed("half an answ", mut s)
+    assert s.notes == 3
+    read_feed("~\n~\n~\n~\n~\n", mut s)
+    assert s.media is .None && s.notes == 0
+}
+
+test "a list without a line break at its end does not run into the next answer" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rice-feed")?
+        defer { dir.close() catch { std.sys.IoError { .. } => () } }
+        std.sys.write_text("${dir.path()}/rice-notes-gone", "4\n5")?
+        // no tool of the desktop there, so all that answers is the list
+        let c = start(["env", "-i", "PATH=/nowhere", "XDG_RUNTIME_DIR=${dir.path()}", "/bin/sh", "-c", FEED.replace("cat ", "/bin/cat ")])?
+        defer { c.abort() }
+        let got = std.bytes.Bytes.new()
+        for _ in 0..200u64 { if !read_now(mut c, mut got) { break }; std.sys.Clock.sleep(std.time.millis(10)) }
+        let marks: u64 = 0
+        for line in (got.to_str()?).lines() { if line == "~" { marks += 1 } }
+        assert marks == 5
+    }
+}
+
+test "a tunnel that is up" {
+    provide { std.sys.Host } {
+        let dir = std.r#test.TempDir.with_prefix("rice-net")?
+        defer { dir.close() catch { std.sys.IoError { .. } => () } }
+        let root = dir.path().clone()
+        for (name, kind, flags) in [("eth0", "INTERFACE=eth0", "0x1003"), ("wg0", "DEVTYPE=wireguard", "0x90")] {
+            std.sys.Fs.make_dir_all("$root/$name")?
+            std.sys.write_text("$root/$name/uevent", kind)?
+            std.sys.write_text("$root/$name/flags", flags)?
+        }
+        assert !tunnel_up(root)
+        std.sys.write_text("$root/wg0/flags", "0x91\n")?
+        assert tunnel_up(root)
+        assert !tunnel_up("$root/nothing")
+    }
+}
+
+test "who listens to the microphone" {
+    let s = Status {}
+    read_feed("~\n~\n~\n~\n[{\"index\":1,\"name\":\"mic\"},{\"index\":2,\"name\":\"out.monitor\"}]\n~\n[{\"source\":1,\"properties\":{\"application.name\":\"vesktop\"}},{\"source\":2,\"properties\":{\"application.name\":\"meter\"}},{\"source\":1,\"properties\":{\"application.name\":\"firefox\"}}]\n", mut s)
+    assert s.mic == "vesktop, firefox"
+    read_feed("~\n~\n~\n~\n~\n", mut s)
+    assert s.mic == ""
+}
+
+test "the bar's one limit of each tool" {
+    let (claude, codex, antigravity) = bar_limits("{\"claude\":{\"five_hour\":{\"used\":9.6,\"resets_at\":50}},\"codex\":{\"primary\":{\"used\":100,\"resets_at\":50}},\"antigravity\":{\"gemini-5h\":{\"used\":3,\"resets_at\":5}}}", 10)
+    assert claude == .Some(10) && codex == .Some(100) && antigravity is .None
+}
+
+test "the time of day out of /proc" {
+    assert since_1970("cpu 1 2\nbtime 1000\n", "50.75 100.0\n") == 1050
+}

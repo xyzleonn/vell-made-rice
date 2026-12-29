@@ -1,0 +1,184 @@
+/// What the launcher looks like: a panel in the upper middle, the rest of the screen is clear.
+namespace bar
+
+const PANEL_W: f32 = 640.0
+const FIELD_H: f32 = 48.0
+const CARET_H: f32 = 26.0
+const ROW_H: f32 = ROW
+const HEAD_H: f32 = 26.0
+const HINT_MAX: f32 = 220.0
+
+/// The panel comes in, and its list folds out below the place to type. Both arrive without swinging.
+const ARRIVE: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.26, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.2, bounce: 0.0 } }
+const UNFOLD: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.38, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.28, bounce: 0.0 } }
+const RISE: f32 = 14.0
+/// So much later than the row above it a row shows up, as a part of the whole.
+const LATER: f32 = 0.07
+
+/// How much of the row `nth` in view can be seen when the list is `out` of the way out.
+fn row_seen(out: f32, nth: u64) -> f32 {
+    std.num.clamp((out - LATER * std.num.min(nth, SHOWN).to_f32()) / (1.0 - LATER * SHOWN.to_f32()), 0.0, 1.0)
+}
+
+/// Of the rows and headings in view.
+fn list_height(l: Launcher) -> f32 {
+    let section = ""
+    let heads: u64 = 0
+    for r in l.list { if r.section != section { section = r.section.clone(); heads += 1 } }
+    let all = l.list.len().to_f32() * ROW_H
+    std.num.min(all, l.shown().to_f32() * ROW_H) + heads.to_f32() * HEAD_H
+}
+
+fn small_font() -> ui.Font { ui.Font { size_pt: SMALL_PT, face: TEXT_FACE, explicit_face: true } }
+fn field_font() -> ui.Font { ui.Font { size_pt: FIELD_PT, face: TEXT_FACE, explicit_face: true } }
+
+/// The place to type.
+pub fn field_id() -> ui.Id { ui.key("all").child("place").child("panel").child("search").child("q") }
+
+fn row_view(l: Launcher, at: u64, seen: f32, mut v: ui.View<Key>) {
+    let r = l.list[at].clone()
+    let look = l.look
+    let ink = look.text
+    let quiet = look.muted
+    // stays put when a search changes the list: sliding, it would cross the headings
+    let plate = v.style(ui.Style { opacity: seen, animate: false, ..soft(look, at == l.chosen) })
+    let sure = l.is_armed(at)
+    let words = v.style(ui.Style { color: .Some(if sure { look.error } else { ink }), font: text_font(), text_align: .Some(.Left) })
+    let less = v.style(ui.Style { color: .Some(quiet), font: small_font(), text_align: .Some(.Right) })
+    let sign = ink
+    let picture = if r.icon.is_empty() { ui.ImageId.none() } else { l.icons.lookup(r.icon) ?? ui.ImageId.none() }
+    let hint = short(r.hint, 80)
+    let hint_w: f32 = if hint.is_empty() { 0.0 } else { std.num.min(v.measure_text(hint, small_font()) + 2.0, HINT_MAX) }
+    v.row("row$at", ui.Box { h: .Fixed(ROW_H), align: .Center, gap: INSET, pad: ui.Insets.xy(INSET, 0.0), style: plate }) { mut v =>
+        v.on_click(.Pick { at: at })
+        v.on_input() { move e =>
+            match e.kind {
+                .Move => ui.Reply.Send(Key.Point { at: at })
+                _ => .Pass
+            }
+        }
+        v.row("sign", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center }) { mut v =>
+            if !picture.is_none() { v.image("icon", ui.Size { w: 28.0, h: 28.0 }, picture) } else if !l.emoji { draw_icon(mut v, "glyph", r.glyph, ICON_LIST, sign) }
+        }
+        v.text_box("title", short(if sure { r.sure } else { r.title }, 160), .Fill, .Fixed(22.0), words)
+        if hint_w > 0.0 { v.text_box("hint", hint, .Fixed(hint_w), .Fixed(18.0), less) }
+    }
+}
+
+/// A heading, or the row `at`; `y` is its top in the whole list.
+@derive(Copy)
+struct Entry { head: bool, at: u64, y: f32 }
+
+/// The rows. They glide when the list scrolls.
+fn list_part(l: Launcher, out: f32, mut v: ui.View<Key>) {
+    let items: Vec<Entry> = []
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    let section = ""
+    let y: f32 = 0.0
+    let target: f32 = 0.0
+    for at in 0..l.list.len() {
+        let first = at == 0 || l.list[at].section != section
+        if first {
+            section = l.list[at].section.clone()
+            items.push(Entry { head: true, at: at, y: y })
+            heights.push(ui.tokens.Pt64.from_f32(HEAD_H).raw)
+            heads.push(true)
+            y += HEAD_H
+        }
+        if at == l.top { target = y - HEAD_H }
+        items.push(Entry { head: false, at: at, y: y })
+        heights.push(ui.tokens.Pt64.from_f32(ROW_H).raw)
+        heads.push(false)
+        y += ROW_H
+    }
+    let height = list_height(l)
+    let scroll = v.spring("scroll", std.num.clamp(target, 0.0, y - height), ui.motion.GLIDE)
+    let list = ui.VList.from(items.len(), 0, heights, heads, height, ROW_H)
+    let _ = list.scroll_by(scroll)
+    let shown = list.shown()
+    let head = v.style(ui.Style { color: .Some(l.look.muted), font: small_font(), text_align: .Some(.Left) })
+    v.stack("list", ui.Box { w: .Fill, h: .Fixed(height) }) { mut v =>
+        v.list("rows", ui.Box { w: .Fill, h: .Fixed(height) }, shown) { mut v =>
+            for i in shown.first..shown.end {
+                let item = items[i]
+                if item.head {
+                    let title = l.list[item.at].section.clone()
+                    v.row("head${item.at}", ui.Box { h: .Fixed(HEAD_H), align: .End, pad: ui.Insets.xy(INSET, HALF) }) { mut v => v.text("text", title, head) }
+                } else { row_view(l, item.at, std.num.clamp((item.y - scroll) / HEAD_H, 0.0, 1.0) * row_seen(out, if item.at > l.top { item.at - l.top } else { 0 }), mut v) }
+            }
+            if shown.sticky is .Some(s) {
+                let title = l.list[items[s.row].at].section.clone()
+                v.row("pinned", ui.Box { h: .Fixed(HEAD_H), align: .End, pad: ui.Insets.xy(INSET, HALF) }) { mut v => v.text("text", title, head) }
+            }
+        }
+    }
+}
+
+pub fn draw_launcher(l: Launcher, mut v: ui.View<Key>) {
+    let no = ui.Mods {}
+    v.key(ui.KeyIn.F { n: 24 }, no, .Begin)
+    v.key(.Up, no, .Up)
+    v.key(.Down, no, .Down)
+    v.key(.Tab, no, .Down)
+    v.key(.Tab, ui.Mods { shift: true }, .Up)
+    v.key(.PageUp, no, .PageUp)
+    v.key(.PageDown, no, .PageDown)
+    v.key(.Enter, no, .Enter)
+    v.key(.Enter, ui.Mods { ctrl: true }, .Folder)
+    v.key(.Escape, no, .Escape)
+
+    let look = l.look
+    let open = v.spring("open", if l.begun { 1.0 } else { 0.0 }, ARRIVE)
+    let out = v.spring("out", if l.begun { 1.0 } else { 0.0 }, UNFOLD)
+    // glides to its new height when a search finds more or less
+    let tall = v.spring("tall", if !l.begun { 0.0 } else if l.list.is_empty() { ROW_H } else { list_height(l) }, UNFOLD)
+    // not scaled: letters that change size on their way tremble
+    let panel = v.style(ui.Style { scale: 1.0, ..dialog_plate(look, open, 0.0) })
+    let fold = v.style(ui.Style { clip_children: true })
+    let head = v.style(ui.Style { color: .Some(look.muted), font: small_font(), text_align: .Some(.Left) })
+    let sign = look.muted
+    let typed = typing_style(look, l.q.is_empty(), l.blink, mut v)
+    let above = l.above()
+
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("ground", ui.Box { w: .Fill, h: .Fill }) { mut v => v.on_click(.Escape) }
+        v.col("place", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { left: 0.0, top: above + RISE * (1.0 - open), right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            v.on_click(.Escape)
+            v.col("panel", ui.Box { w: .Fixed(PANEL_W), h: .Hug, pad: ui.Insets.xy(SPACE, SPACE), style: panel }) { mut v =>
+                v.on_click(.Nothing)
+                v.row("search", ui.Box { h: .Fixed(FIELD_H), align: .Center, gap: SPACE, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+                    draw_icon(mut v, "sign", if l.files { "file-search" } else { "search" }, ICON, sign)
+                    v.field("q", if l.files { "Search files" } else if l.emoji { "Search emoji" } else { "Search" }, l.q, ui.FieldSpec { h: .Fixed(CARET_H), font: .Some(field_font()), style: typed }, { move t => Key.Typed { text: t } })
+                    // a held Enter is one Enter
+                    v.on_input() { move e =>
+                        match e.kind {
+                            .Key { key, repeat } if repeat && key is .Enter => ui.Reply.Send(Key.Nothing)
+                            _ => .Pass
+                        }
+                    }
+                }
+                rule("line", look, .Fill, mut v)
+                v.col("fold", ui.Box { w: .Fill, h: .Fixed(std.num.max(tall, 0.0)), style: fold }) { mut v =>
+                    if l.list.is_empty() {
+                        v.row("none", ui.Box { h: .Fixed(ROW_H), align: .Center, pad: ui.Insets.xy(INSET, 0.0) }) { mut v => v.text("text", l.empty_text(), head) }
+                    } else { list_part(l, out, mut v) }
+                }
+            }
+            v.on_input() { move e =>
+                match e.kind {
+                    .Wheel { dy, precise, .. } => ui.Reply.Send(Key.Wheel { by: if precise { dy } else if dy > 0.0 { WHEEL_ROW } else if dy < 0.0 { -WHEEL_ROW } else { 0.0 } })
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}
+
+impl ui.App<Key> for Launcher {
+    fn draw(s: Launcher, mut v: ui.View<Key>) { draw_launcher(s, mut v) }
+    fn on(mut s: Launcher, msg: Key, mut cmds: ui.Cmds<Key>) {
+        cmds.focus(field_id()) // also after a click: typing always goes there
+        s.press(msg)
+    }
+}

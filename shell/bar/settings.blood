@@ -1,0 +1,294 @@
+/// The settings window: what it shows and what a click means. No windows and no processes in here.
+namespace bar
+
+@derive(Copy, Eq, Show)
+pub enum Page { Wallpaper, Displays, Look, Input, Power, Apps, Shortcuts, Sound, Graphics, System }
+
+@derive(Copy, Eq)
+pub enum Do {
+    Begin
+    Close
+    Nothing
+    Show { page: Page }
+    Target { at: u64 }              // 0 is every monitor, then the monitors from the left
+    Wall { at: u64 }
+    Random
+    Scale { mon: u64, to: u64 }     // in 120ths
+    Turn { mon: u64, to: u64 }
+    Size { mon: u64, at: u64 }
+    Rate { mon: u64, at: u64 }
+    Primary { mon: u64 }
+    Earlier { mon: u64 }            // one place to the left
+    Keep
+    Revert
+    Output { at: u64 }
+    Input { at: u64 }
+    Vrr
+    Set { at: u64, to: u64 }        // option `at` to its value `to`
+    Widget { mon: u64, to: WidgetLayout }
+    CardPower { to: u64 }           // the power limit of the graphics card, in watts
+    CardFan { to: FanWay }
+    Restart                         // bar and shell, as after a login
+}
+
+/// One monitor as it is to be: `mode` is `WxH@R`, the scale is in 120ths.
+@derive(Eq)
+pub struct Display { name: str, title: str, modes: Vec<str>, mode: str, scale: u64, turn: u64 }
+
+@derive(Eq)
+pub struct Shortcut { group: str, what: str, keys: str }
+
+@derive(Eq)
+pub struct Dev { name: str, title: str, on: bool }
+
+@derive(Eq)
+pub struct Fact { name: str, value: str }
+
+pub struct Setup {
+    look: Look
+    page: Page = Page.Wallpaper
+    screens: Vec<Display> = []
+    primary: str = ""
+    vrr: bool = false
+    walls: Vec<str> = []
+    used: Vec<str> = []             // the wallpaper of each monitor, as `screens`
+    target: u64 = 0
+    pictures: Map<str, ui.ImageId>
+    binds: Vec<Shortcut> = []
+    outputs: Vec<Dev> = []
+    inputs: Vec<Dev> = []
+    facts: Vec<Fact> = []
+    opts: Vec<Opt> = []
+    now: Vec<str> = []              // what the file says for each of `opts`
+    widgets: Vec<WidgetLayout> = [] // desktop widget layout per monitor in `screens`
+    card: Option<Card> = .None      // the graphics card, as last read
+    card_read: bool = false         // an answer has come, even if it was none
+    card_failed: bool = false       // it did not take the last change
+    left: u64 = 0                   // seconds until a monitor change is taken back, 0 for none
+    todo: Vec<Do> = []
+    closing: bool = false
+    begun: bool = false
+    tick: u64 = 0                   // moves the preview, only on the Appearance page
+}
+
+pub fn Setup.new(look: Look) -> Setup { Setup { look: look, pictures: Map.new() } }
+
+pub fn Setup.press(mut s: Setup, msg: Do) {
+    match msg {
+        .Begin => s.begun = true
+        .Close => s.closing = true
+        .Nothing => ()
+        .Show { page } => { s.page = page; s.todo.push(msg) }
+        .Target { at } => s.target = at
+        _ => s.todo.push(msg)
+    }
+}
+
+// ---- monitors ----
+
+const SCALES: [u64; 19] = [90, 96, 100, 108, 120, 128, 132, 144, 150, 160, 168, 180, 192, 200, 210, 216, 240, 300, 360]
+
+/// Width, height and speed of `WxH@R`.
+pub fn mode_parts(mode: str) -> (u64, u64, u64) {
+    let at = mode.split("@")
+    let size = at[0].split("x")
+    if size.len() < 2 { return (0, 0, 0) }
+    (whole_big(size[0].clone()), whole_big(size[1].clone()), if at.len() > 1 { whole_big(at[1].clone()) } else { 60 })
+}
+
+/// Hyprland wants whole points after scaling, so only the scales that fit, in 120ths.
+pub fn scales_of(mode: str) -> Vec<u64> {
+    let (w, h, _) = mode_parts(mode)
+    let out: Vec<u64> = []
+    if w == 0 || h == 0 { out.push(120); return out }
+    for i in 0..19u64 {
+        let n = SCALES[i]
+        if (w * 120) % n == 0 && (h * 120) % n == 0 && h * 120 / n >= 600 { out.push(n) }
+    }
+    out
+}
+
+/// Sizes, the largest first, without the speeds.
+pub fn sizes_of(modes: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in modes {
+        let size = m.split("@")[0].clone()
+        if !out.contains(size) { out.push(size) }
+    }
+    out
+}
+
+pub fn rates_of(modes: Vec<str>, mode: str) -> Vec<str> {
+    let size = mode.split("@")[0].clone()
+    let out: Vec<str> = []
+    for m in modes { if m.split("@")[0] == size { out.push(m.clone()) } }
+    out
+}
+
+/// `2560x1440@239.97Hz` becomes `2560x1440@240`; the largest and fastest first, each once.
+pub fn tidy_modes(raw: Vec<str>) -> Vec<str> {
+    let keys: Vec<(u64, u64, u64)> = []
+    for m in raw {
+        let at = m.split("@")
+        let size = at[0].split("x")
+        if at.len() < 2 || size.len() < 2 { continue }
+        let speed = std.num.parse_f64(at[1].replace("Hz", "")) catch { std.Malformed { .. } => 0.0 }
+        let w = whole_big(size[0].clone())
+        let h = whole_big(size[1].clone())
+        let key = (w * h, w * 100000 + h, (speed + 0.5).to_u64())
+        if keys.contains(key) { continue }
+        let i: u64 = 0
+        while i < keys.len() && (keys[i].0 > key.0 || (keys[i].0 == key.0 && (keys[i].1 > key.1 || (keys[i].1 == key.1 && keys[i].2 > key.2)))) { i += 1 }
+        keys.insert(i, key) catch { std.NotFound { .. } => () }
+    }
+    let out: Vec<str> = []
+    for k in keys { out.push("${k.1 / 100000}x${k.1 % 100000}@${k.2}") }
+    out
+}
+
+@derive(std.Json)
+struct RawDisplay { name: str, description: str = "", width: u64 = 0, height: u64 = 0, refreshRate: f64 = 60.0, x: i64 = 0, scale: f64 = 1.0, transform: u64 = 0, disabled: bool = false, availableModes: Vec<str> = [] }
+
+@derive(std.Json)
+struct Saved { name: str, mode: str = "", scale: f64 = 1.0, rotation: u64 = 0 }
+
+@derive(std.Json)
+struct RiceSettings { monitors: Vec<Saved> = [], primary: str = "", vrr: bool = false, wallpapers: std.Map<str, str> = std.Map.new() }
+
+/// The monitors Hyprland knows (`j/monitors all`), with what was chosen before, in the chosen order.
+pub fn read_screens_setup(monitors: str, settings: str) -> Vec<Display> {
+    let raw = std.json.decode<Vec<RawDisplay>>(monitors) catch { std.json.Bad { .. } => return [] }
+    let saved = std.json.decode<RiceSettings>(settings) catch { std.json.Bad { .. } => RiceSettings {} }
+    let out: Vec<Display> = []
+    let places: Vec<i64> = []
+    for i in 0..raw.len() {
+        if raw[i].disabled { continue }
+        let d = Display { name: raw[i].name.clone(), title: raw[i].description.clone(), modes: tidy_modes(raw[i].availableModes.clone()), mode: "${raw[i].width}x${raw[i].height}@${(raw[i].refreshRate + 0.5).to_u64()}", scale: (raw[i].scale * 120.0 + 0.5).to_u64(), turn: raw[i].transform }
+        let place = 1000000 + raw[i].x
+        for n in 0..saved.monitors.len() {
+            if saved.monitors[n].name != d.name { continue }
+            place = n.to_i64()
+            if !saved.monitors[n].mode.is_empty() { d.mode = saved.monitors[n].mode.clone() }
+            d.scale = (saved.monitors[n].scale * 120.0 + 0.5).to_u64()
+            d.turn = saved.monitors[n].rotation
+        }
+        let at: u64 = 0
+        while at < places.len() && places[at] <= place { at += 1 }
+        places.insert(at, place) catch { std.NotFound { .. } => () }
+        out.insert(at, d) catch { std.NotFound { .. } => () }
+    }
+    out
+}
+
+/// The `monitors` value of settings.json, as monitors.lua reads it.
+pub fn screens_json(screens: Vec<Display>) -> str {
+    let out: Vec<str> = []
+    for d in screens {
+        let scale = d.scale.to_f64() / 120.0
+        out.push("{\"mode\":${std.json.encode(d.mode.clone())},\"name\":${std.json.encode(d.name.clone())},\"rotation\":${d.turn},\"scale\":$scale}")
+    }
+    "[${std.text.join(out, ",")}]"
+}
+
+/// The same object with `key` set to `value`, which is JSON already. Everything else stays as it
+/// was written. `.None` if `text` is no object: then nothing is to be saved.
+pub fn with_key(text: str, key: str, value: str) -> Option<str> {
+    let out: Vec<str> = []
+    let found = false
+    let trimmed = text.trim()
+    if !trimmed.starts_with("{") || !trimmed.ends_with("}") { return .None }
+    let c = std.json.Cursor.new(std.bytes.of_str(trimmed))
+    loop {
+        let next = c.next_field() catch { std.json.Bad { .. } => return .None }
+        let .Some(f) = next else { break }
+        let name = str_of(f.key_raw)
+        let mine = name == key
+        let raw = f.value.raw() catch { std.json.Bad { .. } => return .None }
+        let kept = if mine { value.clone() } else { str_of(raw) }
+        if mine { found = true }
+        out.push("\"$name\": $kept")
+    }
+    if !found { out.push("\"$key\": $value") }
+    .Some("{\n  ${std.text.join(out, ",\n  ")}\n}\n")
+}
+
+fn str_of(raw: [u8]) -> str {
+    let b = std.bytes.Bytes.new()
+    b.push_bytes(raw)
+    b.to_str() catch { Malformed { .. } => "" }
+}
+
+// ---- shortcuts ----
+
+@derive(std.Json)
+struct RawBind { modmask: u64 = 0, key: str = "", description: str = "" }
+
+fn key_name(key: str) -> str {
+    match key {
+        "comma" => ","
+        "period" => "."
+        "slash" => "/"
+        "minus" => "-"
+        "plus" => "+"
+        "escape" => "Esc"
+        "return" => "Enter"
+        "Return" => "Enter"
+        "space" => "Space"
+        "mouse:272" => "Left drag"
+        "mouse:273" => "Right drag"
+        "mouse_up" => "Wheel up"
+        "mouse_down" => "Wheel down"
+        "XF86AudioRaiseVolume" => "Volume up"
+        "XF86AudioLowerVolume" => "Volume down"
+        "XF86AudioMute" => "Mute"
+        "XF86AudioMicMute" => "Mic mute"
+        "XF86AudioPlay" => "Play"
+        "XF86AudioPause" => "Pause"
+        "XF86AudioNext" => "Next"
+        "XF86AudioPrev" => "Previous"
+        "XF86MonBrightnessUp" => "Brightness up"
+        "XF86MonBrightnessDown" => "Brightness down"
+        _ => if key.len() == 1 { key.upper() } else { key.clone() }
+    }
+}
+
+/// `j/binds`: those that say what they are for, grouped by the part before the colon.
+pub fn read_binds(json: str) -> Vec<Shortcut> {
+    let raw = std.json.decode<Vec<RawBind>>(json) catch { std.json.Bad { .. } => return [] }
+    let all: Vec<Shortcut> = []
+    let groups: Vec<str> = []
+    for i in 0..raw.len() {
+        if raw[i].description.is_empty() { continue }
+        let words = raw[i].description.split(": ")
+        let group = if words.len() > 1 { words[0].clone() } else { "Other" }
+        let what = if words.len() > 1 { raw[i].description[words[0].len() + 2..raw[i].description.len()].clone() } else { raw[i].description.clone() }
+        let keys: Vec<str> = []
+        let m = raw[i].modmask
+        if m / 64 % 2 == 1 { keys.push("Super") }
+        if m / 4 % 2 == 1 { keys.push("Ctrl") }
+        if m / 8 % 2 == 1 { keys.push("Alt") }
+        if m % 2 == 1 { keys.push("Shift") }
+        keys.push(key_name(raw[i].key.clone()))
+        if !groups.contains(group) { groups.push(group.clone()) }
+        all.push(Shortcut { group: group, what: what, keys: std.text.join(keys, " + ") })
+    }
+    let out: Vec<Shortcut> = []
+    for g in groups { for b in all { if b.group == g { out.push(b.clone()) } } }
+    out
+}
+
+// ---- sound ----
+
+@derive(std.Json)
+struct RawDev { name: str = "", description: str = "" }
+
+/// `pactl -f json list sinks` or `sources`; what only records a speaker is left out.
+pub fn read_devs(json: str, default: str) -> Vec<Dev> {
+    let raw = std.json.decode<Vec<RawDev>>(json) catch { std.json.Bad { .. } => return [] }
+    let out: Vec<Dev> = []
+    for i in 0..raw.len() {
+        if raw[i].name.ends_with(".monitor") { continue }
+        out.push(Dev { name: raw[i].name.clone(), title: raw[i].description.clone(), on: raw[i].name == default })
+    }
+    out
+}

@@ -1,0 +1,36 @@
+namespace bar
+
+test "waiting notifications are the shown and the past ones, newest first" {
+    let shown = "[\n  {\n    \"id\": 7,\n    \"app_name\": \"Discord\",\n    \"summary\": \"Hi\",\n    \"body\": \"over\\ntwo lines\",\n    \"actions\": {\"default\": \"Open\"}\n  }\n]\n"
+    let past = "[\n  {\n    \"id\": 9,\n    \"app_name\": null,\n    \"summary\": \"T\",\n    \"body\": null,\n    \"actions\": {}\n  },\n  {\n    \"id\": 3,\n    \"app_name\": \"App\",\n    \"summary\": \"old\",\n    \"body\": null,\n    \"actions\": {}\n  }\n]\n"
+    let all = read_inbox(shown, past, "3\n")
+    assert all.len() == 2
+    assert all[0] == Note { id: 9, app: "Message", title: "T", body: "" }
+    assert all[1] == Note { id: 7, app: "Discord", title: "Hi", body: "over two lines" }
+    assert read_inbox("", "no json", "").is_empty()
+    assert notes_of("$shown~\n$past~\n9 7 3\n").is_empty()
+    assert inbox_command(.Drop { id: 7 })[1] == "dismiss"
+    assert inbox_command(.Nothing).is_empty()
+}
+
+test "what was put away stays apart, also when the old list was read without its last line break" {
+    let first: Vec<u64> = [1]
+    let next: Vec<u64> = [8, 4]
+    let list = with_gone(with_gone("", first).trim().clone(), next)
+    let past = "[{\"id\":8},{\"id\":4},{\"id\":1}]"
+    assert read_inbox("", past, list).is_empty()
+}
+
+test "a press takes its cards off the list" {
+    let all: Vec<Note> = [Note { id: 9, app: "a", title: "t", body: "" }, Note { id: 7, app: "a", title: "t", body: "" }]
+    assert taken(all, .Drop { id: 7 }).len() == 1
+    assert taken(all, .Open { id: 9 })[0] == 9
+    assert taken(all, .Clear).len() == 2
+    assert taken(all, .Close).is_empty()
+}
+
+test "a panel hangs under its icon and stays on the screen" {
+    assert under(1000.0, 300.0, 2560.0) == 850.0
+    assert under(2550.0, 300.0, 2560.0) == 2560.0 - 300.0 - EDGE
+    assert under(10.0, 300.0, 2560.0) == EDGE
+}

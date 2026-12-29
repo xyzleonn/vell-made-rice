@@ -1,0 +1,22 @@
+/// The colors, those of Vell (view2/app.css): black, grays and white. Color is left for what warns.
+namespace bar
+
+@derive(Copy, Eq)
+pub struct Look {
+    surface: ui.Color   // the bar, and what is cut out of white
+    raised: ui.Color    // every panel
+    text: ui.Color
+    muted: ui.Color
+    primary: ui.Color   // what is on or chosen
+    ink: ui.Color       // on `primary`
+    error: ui.Color
+}
+
+fn rgb(n: u32) -> ui.Color { ui.Color.from_rgb(n, 1.0) }
+
+pub fn Look.night() -> Look {
+    Look {
+        surface: rgb(0x000000), raised: rgb(0x111111), text: rgb(0xf5f5f5), muted: rgb(0xa8a8a8)
+        primary: rgb(0xf5f5f5), ink: rgb(0x000000), error: rgb(0xf87171)
+    }
+}

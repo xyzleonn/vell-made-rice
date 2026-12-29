@@ -1,0 +1,31 @@
+/* The rice look: black glass, white text, Inter. See ~/.config/matugen/templates/discord.css. */
+:root, .theme-dark, .theme-light, .visual-refresh {
+    --font-primary: "Inter", sans-serif !important;
+    --font-display: "Inter", sans-serif !important;
+    --font-headline: "Inter", sans-serif !important;
+    --font-code: "JetBrainsMono Nerd Font", monospace !important;
+    --background-base-lowest: #0a0a0a !important;
+    --background-base-lower: #0a0a0a !important;
+    --background-base-low: #101010 !important;
+    --background-surface-high: #161616 !important;
+    --background-surface-higher: #1c1c1c !important;
+    --background-surface-highest: #262626 !important;
+    --chat-background-default: #1c1c1c !important;
+    --background-primary: #101010 !important;
+    --background-secondary: #0a0a0a !important;
+    --background-tertiary: #0a0a0a !important;
+    --background-floating: #161616 !important;
+    --text-default: #f5f5f5 !important;
+    --text-normal: #f5f5f5 !important;
+    --text-strong: #ffffff !important;
+    --header-primary: #f5f5f5 !important;
+    --text-muted: #a3a3a3 !important;
+    --text-subtle: #a3a3a3 !important;
+    --channels-default: #a3a3a3 !important;
+    --text-link: #f5f5f5 !important;
+    --text-brand: #f5f5f5 !important;
+    --brand-500: #3a3a3a !important;
+    --control-primary-background-default: #3a3a3a !important;
+    --radius-sm: 10px !important;
+    --radius-md: 10px !important;
+}

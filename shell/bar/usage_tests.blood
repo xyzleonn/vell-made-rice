@@ -1,0 +1,21 @@
+namespace bar
+
+test "the limits that still count" {
+    let all = limits_of("{\"codex\":{\"w\":{\"title\":\"Week\",\"used\":31.9,\"resets_at\":201000}},\"claude\":{\"five_hour\":{\"title\":\"5 hours\",\"used\":46,\"resets_at\":12400,\"updated\":700},\"old\":{\"used\":1,\"resets_at\":5}}}", 1000)
+    assert all.len() == 2
+    assert all[1].used == 32      // rounded as in the bar
+    assert all[0] == Limit { tool: "Claude", title: "5 hours", used: 46, left: 11400, ago: 5 }
+    assert last_checked(all[0].ago) == "Last checked: 5 min ago"
+    assert last_checked(all[1].ago) == "Last checked: unknown"
+    assert last_checked(0) == "Last checked: just now"
+    assert last_checked(4320) == "Last checked: 3 d ago"
+    assert resets_in(all[0].left) == "Resets in 3 h 10 min"
+    assert resets_in(all[1].left) == "Resets in 2 d 7 h"
+    assert resets_in(10) == "Resets in 1 min"
+    // a window that has ended is empty, not unknown
+    let over = "{\"claude\":{\"five_hour\":{\"title\":\"5 hours\",\"used\":80,\"resets_at\":900000,\"updated\":890000}}}"
+    assert limits_of(over, 900001)[0] == Limit { tool: "Claude", title: "5 hours", used: 0, left: 0, ago: 166 }
+    let (claude, _, _) = bar_limits(over, 900001)
+    assert claude == .Some(0) && resets_in(0) == "Nothing used yet"
+    assert limits_of(over, 1590000).is_empty()
+}

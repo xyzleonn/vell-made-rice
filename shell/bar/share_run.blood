@@ -1,0 +1,116 @@
+/// Runs the screen-sharing picker overlay when `hypr/scripts/share-picker` asks via control socket.
+namespace bar
+
+pub linear struct ShareRun {
+    open: Option<Sheet<ShareModel, ShareTap>>
+    pipe: str
+    thumbs: Icons
+    icons: Icons
+}
+
+pub fn ShareRun.new(move thumbs: Vec<str>, move icon: Vec<str>) -> ShareRun needs { std.sys.Env } {
+    ShareRun { open: .None, pipe: "", thumbs: Icons.of_windows(thumbs), icons: Icons.new(icon, data_dirs()) }
+}
+
+pub fn ShareRun.is_open(r: ShareRun) -> bool { r.open is .Some(_) }
+
+fn safe_share_path(path: str) -> bool needs { std.sys.Env } {
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let prefix = "$dir/rice-share-"
+    path.starts_with(prefix) && !path.contains("..") && !path.contains("\n")
+}
+
+fn write_share_pipe(pipe: str, answer: str) needs { std.sys.Process } {
+    if pipe.is_empty() { return }
+    launch(["timeout", "3", "sh", "-c", "printf '%s\\n' \"$$1\" > \"$$2\"", "sh", answer.clone(), pipe.clone()])
+}
+
+/// Cancels any active picker, unblocking `share-picker` with an empty line.
+pub fn ShareRun.cancel(mut r: ShareRun) needs { ui.WindowHost, std.sys.Process } {
+    let pipe = std.mem.take(mut r.pipe)
+    if !pipe.is_empty() { write_share_pipe(pipe, "") }
+    if std.mem.take(mut r.open) is .Some(s) {
+        let gone = s
+        gone.win.close()
+        r.thumbs.forget_window()
+        r.icons.forget_window()
+    }
+}
+
+/// Opens the picker for the request written at `path`.
+pub fn ShareRun.open_request(mut r: ShareRun, path: str, apps: Vec<App>, look: Look) -> bool needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    if !safe_share_path(path) { return false }
+    let text = read_small(path, 512_000) ?? ""
+    if text.is_empty() { return false }
+    let req = std.json.decode<ShareRequest>(text) catch { std.json.Bad { .. } => return false }
+    if !safe_share_path(req.pipe) { return false }
+    r.cancel()
+
+    let primary = read_saved().primary
+    let outputs = parse_share_outputs(req.outputs, primary)
+    let windows = parse_share_windows(req.windows)
+    let clients = read_choices(ask("j/clients") ?? "[]")
+    for w in mut windows {
+        for c in clients {
+            if !w.address.is_empty() && c.address == w.address {
+                w.shot = c.shot.clone()
+                if w.title.is_empty() { w.title = c.title.clone() }
+                break
+            }
+        }
+        let low = std.text.lower(w.app)
+        for a in apps {
+            if std.text.lower(a.class) == low || std.text.lower(a.id) == low { w.icon = a.icon.clone(); break }
+        }
+    }
+
+    let model = ShareModel { look: look, outputs: outputs, windows: windows, remember: req.allow }
+    let .Some(sheet) = open_sheet("rice-share", move model) else { return false }
+    r.thumbs.forget_pixels()
+    r.pipe = req.pipe
+    r.open = .Some(sheet)
+    true
+}
+
+pub fn ShareRun.round(mut r: ShareRun, look: Look) needs { ui.WindowHost, std.sys.Host } {
+    let .Some(open) = std.mem.take(mut r.open) else { return }
+    let s = open
+    if s.app.look != look { s.app.look = look; s.scene.invalidate() }
+    for o in s.app.outputs { r.thumbs.want("out:${o.name}") }
+    for w in s.app.windows {
+        if !w.shot.is_empty() { r.thumbs.want(w.shot) }
+        if !w.icon.is_empty() { r.icons.want(w.icon) }
+    }
+    if r.thumbs.collect(mut s.win) {
+        for o in s.app.outputs { s.app.pictures.insert("out:${o.name}", r.thumbs.get("out:${o.name}")) }
+        for w in s.app.windows { if !w.shot.is_empty() { s.app.pictures.insert(w.shot.clone(), r.thumbs.get(w.shot)) } }
+        s.scene.invalidate()
+    }
+    if r.icons.collect(mut s.win) {
+        for w in s.app.windows { if !w.icon.is_empty() { s.app.icons.insert(w.icon.clone(), r.icons.get(w.icon)) } }
+        s.scene.invalidate()
+    }
+    let alive = s.round(10)
+    let picked = std.mem.take(mut s.app.picked)
+    let remember = s.app.remember
+    let cancelled = s.app.cancelled
+    if picked is .Some(what) {
+        let pipe = std.mem.take(mut r.pipe)
+        s.win.close()
+        r.thumbs.forget_window()
+        r.icons.forget_window()
+        write_share_pipe(pipe, format_share_answer(what, remember))
+    } else if cancelled || !alive {
+        r.open = .Some(s)
+        r.cancel()
+    } else {
+        r.open = .Some(s)
+    }
+}
+
+pub fn ShareRun.close(move r: ShareRun) needs { ui.WindowHost, std.sys.Process } {
+    r.cancel()
+    let ShareRun { thumbs, icons, .. } = move r
+    thumbs.close()
+    icons.close()
+}

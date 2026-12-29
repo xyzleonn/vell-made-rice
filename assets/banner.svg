@@ -1,0 +1,44 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="336" viewBox="0 0 1280 336" role="img" aria-labelledby="name">
+  <title id="name">vell-made-rice — a lean Hyprland desktop written in Blood</title>
+  <style>
+    .wink { transform-origin: 74px 52px; animation: wink 6.5s ease-in-out infinite; }
+    @keyframes wink { 0%,64%,70%,100% { transform:scaleY(1) } 67% { transform:scaleY(.08) } }
+    .trace { stroke-dasharray: 26 570; animation: run 7s linear infinite; }
+    @keyframes run { to { stroke-dashoffset:-596 } }
+    @media (prefers-reduced-motion: reduce) { .wink,.trace { animation:none } }
+  </style>
+  <defs>
+    <pattern id="grid" width="28" height="28" patternUnits="userSpaceOnUse"><circle cx="14" cy="14" r="1.2" fill="#2e2f34"/></pattern>
+    <linearGradient id="fade"><stop stop-color="#86868d"/><stop offset="1" stop-color="#25262b"/></linearGradient>
+    <path id="wire" d="M-20 40H64Q84 40 104 60L170 126Q190 146 210 146H246"/>
+    <g id="traces" fill="none" stroke="url(#fade)" stroke-width="1.5">
+      <use href="#wire" y="-56"/><use href="#wire" y="-28"/><use href="#wire"/><use href="#wire" y="28"/><use href="#wire" y="56"/>
+      <use href="#wire" y="-28" class="trace" stroke="#f5f5f5" stroke-width="2.5"/>
+      <circle cx="246" cy="118" r="4" fill="#b3b4bb" stroke="none"/>
+    </g>
+    <path id="eye" fill-rule="evenodd" d="M5 23Q46 25 46 53A20 20 0 0 1 6 53ZM17 52a9 9 0 1 0 18 0a9 9 0 1 0 -18 0Z"/>
+    <clipPath id="frame"><rect width="1280" height="336" rx="22"/></clipPath>
+  </defs>
+  <g clip-path="url(#frame)">
+    <rect width="1280" height="336" fill="#111111"/>
+    <rect width="1280" height="336" fill="url(#grid)"/>
+    <use href="#traces"/><use href="#traces" transform="translate(1280 336) rotate(180)"/>
+    <rect x="1" y="1" width="1278" height="334" rx="21" fill="none" stroke="#ffffff" stroke-opacity="0.10" stroke-width="2"/>
+    <g fill="#f5f5f5" transform="translate(302 90) scale(1.05)">
+      <use href="#eye"/><g class="wink"><use href="#eye" transform="translate(100 0) scale(-1 1)"/></g>
+      <path d="M42 71H58L50 82Z"/>
+    </g>
+    <text x="434" y="176" fill="#f5f5f5" font-family="Inter,Helvetica Neue,Arial,sans-serif" font-size="86" font-weight="700" letter-spacing="-4">vell-made-rice</text>
+    <text x="640" y="238" text-anchor="middle" fill="#a8a8a8" font-family="Inter,Helvetica Neue,Arial,sans-serif" font-size="20">A lean Hyprland desktop written in Blood — well-made, Vell-styled.</text>
+    <g font-family="JetBrains Mono,monospace" font-size="13" fill="#c2c2c2">
+      <rect x="366" y="264" width="142" height="28" rx="14" fill="#0a0a0a" stroke="#ffffff" stroke-opacity="0.14"/>
+      <text x="437" y="282" text-anchor="middle">Blood + wgpu</text>
+      <rect x="520" y="264" width="132" height="28" rx="14" fill="#0a0a0a" stroke="#ffffff" stroke-opacity="0.14"/>
+      <text x="586" y="282" text-anchor="middle">~94 MB PSS</text>
+      <rect x="664" y="264" width="118" height="28" rx="14" fill="#0a0a0a" stroke="#ffffff" stroke-opacity="0.14"/>
+      <text x="723" y="282" text-anchor="middle">0 Quickshell</text>
+      <rect x="794" y="264" width="120" height="28" rx="14" fill="#0a0a0a" stroke="#ffffff" stroke-opacity="0.14"/>
+      <text x="854" y="282" text-anchor="middle">&lt; 1 ms GPU</text>
+    </g>
+  </g>
+</svg>

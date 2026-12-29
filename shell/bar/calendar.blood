@@ -1,0 +1,120 @@
+/// The calendar under the clock: a month to leaf through, a day to pick.
+namespace bar
+
+@derive(Copy, Eq)
+pub struct Date { year: u64, month: u64, day: u64 }
+
+@derive(Copy, Eq)
+pub enum Day {
+    Begin
+    Close
+    Nothing
+    Now                       // back to today
+    Turn { forward: bool }    // a month on or back
+    Pick { date: Date }
+    Move { days: i64 }        // the arrow keys
+    Wheel { by: f32 }
+}
+
+pub struct Calendar {
+    today: Date
+    picked: Date
+    year: u64                 // the month that is shown
+    month: u64
+    look: Look = Look.night()
+    rolled: f32 = 0.0
+    closing: bool = false
+    begun: bool = false
+}
+
+pub fn Calendar.new(today: Date) -> Calendar { Calendar { today: today, picked: today, year: today.year, month: today.month } }
+
+pub fn days_in(year: u64, month: u64) -> u64 {
+    if month == 2 { return if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) { 29 } else { 28 } }
+    if month == 4 || month == 6 || month == 9 || month == 11 { 30 } else { 31 }
+}
+
+/// Monday is 0 (Sakamoto).
+pub fn weekday(year: u64, month: u64, day: u64) -> u64 {
+    let shift: Vec<u64> = [0, 3, 2, 5, 0, 3, 5, 1, 4, 6, 2, 4]
+    let y = if month < 3 { year - 1 } else { year }
+    let sunday_first = (y + y / 4 - y / 100 + y / 400 + shift[month - 1] + day) % 7
+    (sunday_first + 6) % 7
+}
+
+fn weeks_in(year: u64) -> u64 {
+    let first = weekday(year, 1, 1)
+    if first == 3 || (first == 2 && days_in(year, 2) == 29) { 53 } else { 52 }
+}
+
+/// The ISO number of the week.
+pub fn week_of(d: Date) -> u64 {
+    let nth = d.day
+    for m in 1..d.month { nth += days_in(d.year, m) }
+    let w = (nth + 9 - weekday(d.year, d.month, d.day)) / 7
+    if w == 0 { weeks_in(d.year - 1) } else if w > weeks_in(d.year) { 1 } else { w }
+}
+
+fn month_after(year: u64, month: u64, forward: bool) -> (u64, u64) {
+    if forward { if month == 12 { (year + 1, 1) } else { (year, month + 1) } }
+    else { if month == 1 { (year - 1, 12) } else { (year, month - 1) } }
+}
+
+/// The day in place `at` of the six weeks that show a month.
+pub fn cell(year: u64, month: u64, at: u64) -> Date {
+    let first = weekday(year, month, 1)
+    let long = days_in(year, month)
+    if at < first {
+        let (y, m) = month_after(year, month, false)
+        return Date { year: y, month: m, day: days_in(y, m) + at + 1 - first }
+    }
+    let n = at - first + 1
+    if n <= long { return Date { year: year, month: month, day: n } }
+    let (y, m) = month_after(year, month, true)
+    Date { year: y, month: m, day: n - long }
+}
+
+fn next_day(d: Date, forward: bool) -> Date {
+    if forward {
+        if d.day < days_in(d.year, d.month) { return Date { year: d.year, month: d.month, day: d.day + 1 } }
+        let (y, m) = month_after(d.year, d.month, true)
+        return Date { year: y, month: m, day: 1 }
+    }
+    if d.day > 1 { return Date { year: d.year, month: d.month, day: d.day - 1 } }
+    let (y, m) = month_after(d.year, d.month, false)
+    Date { year: y, month: m, day: days_in(y, m) }
+}
+
+fn Calendar.show(mut c: Calendar, d: Date) { c.picked = d; c.year = d.year; c.month = d.month }
+
+fn Calendar.turn(mut c: Calendar, forward: bool) {
+    let (y, m) = month_after(c.year, c.month, forward)
+    if y >= 1900 && y <= 2200 { c.year = y; c.month = m }
+}
+
+pub fn Calendar.press(mut c: Calendar, msg: Day) {
+    match msg {
+        .Begin => c.begun = true
+        .Close => c.closing = true
+        .Nothing => ()
+        .Now => c.show(c.today)
+        .Turn { forward } => c.turn(forward)
+        .Pick { date } => c.show(date)
+        .Move { days } => {
+            let d = c.picked
+            for _ in 0..(if days < 0 { 0 - days } else { days }).to_u64() { d = next_day(d, days > 0) }
+            c.show(d)
+        }
+        .Wheel { by } => {
+            if (by < 0.0) != (c.rolled < 0.0) { c.rolled = 0.0 }
+            c.rolled += by
+            while c.rolled >= WHEEL_STEP { c.rolled -= WHEEL_STEP; c.turn(true) }
+            while c.rolled <= -WHEEL_STEP { c.rolled += WHEEL_STEP; c.turn(false) }
+        }
+    }
+}
+
+impl ui.App<Day> for Calendar {
+    fn draw(s: Calendar, mut v: ui.View<Day>) { draw_calendar(s, mut v) }
+    fn on(mut s: Calendar, msg: Day, mut cmds: ui.Cmds<Day>) { s.press(msg) }
+}

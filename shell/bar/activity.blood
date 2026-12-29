@@ -1,0 +1,38 @@
+/// Is somebody typing or using the mouse right now? A second hypridle says so on its output.
+/// It learns that from the compositor's idle notice, so no key is ever read.
+namespace bar
+
+pub linear struct Activity { job: Option<Worker> }
+
+/// `setpriv` ends it together with the shell, even when the shell is killed.
+pub fn Activity.new() -> Activity needs { std.sys.Process, std.sys.Clock, std.sys.Env } {
+    Activity { job: begin_worker(["setpriv", "--pdeathsig", "TERM", "hypridle", "-q", "-c", home(".config/hypr/activity.conf")], "") }
+}
+
+/// The last thing it said counts; without a new word it stays as it was.
+pub fn heard_activity(text: str, was: bool) -> bool {
+    let now = was
+    for line in text.lines() {
+        if line == "rice:active" { now = true }
+        if line == "rice:idle" { now = false }
+    }
+    now
+}
+
+pub fn Activity.poll(mut a: Activity, mut s: Status) needs { std.sys.Process } {
+    let .Some(w) = std.mem.replace(mut a.job, .None) else { return }
+    let running = move w
+    let more = read_now(mut running.child, mut running.got)
+    s.active = heard_activity(running.got.to_str() catch { Malformed { .. } => "" }, s.active)
+    running.got.clear()
+    if more { stop_worker(std.mem.replace(mut a.job, .Some(move running))) } else {
+        let Worker { child, .. } = move running
+        child.abort()
+        s.active = false
+    }
+}
+
+pub fn Activity.close(move a: Activity) needs { std.sys.Process } {
+    let Activity { job } = move a
+    stop_worker(move job)
+}

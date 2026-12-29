@@ -1,0 +1,481 @@
+/// The desktop shell. For now: a bar on every monitor.
+namespace bar
+
+const VERSION: str = "rice-shell 0.1"
+const SECOND: u64 = 1_000_000_000
+const POWER: str = "/sys/class/power_supply"
+
+/// One bar's own copy of what it shows, and what was clicked on it.
+struct Face { model: Model, got: Vec<Msg> }
+
+impl ui.App<Msg> for Face {
+    fn draw(s: Face, mut v: ui.View<Msg>) { draw_bar(s.model, mut v) }
+    fn on(mut s: Face, msg: Msg, mut cmds: ui.Cmds<Msg>) { s.got.push(msg) }
+}
+
+struct Bar { monitor: str, win: ui.Window, scene: ui.Scene<Msg>, face: Face, art: Vec<ui.ImageId>, art_pt: f32, art_px: u64 = 18 }
+
+/// What all bars share.
+struct World { monitors: Vec<Monitor>, look: Look, status: Status, clock: Clock, serial: u64, pid: i64, tries: u64, apps: Vec<App>, apps_mark: Option<u64>, clients: str, turn: u64 }
+
+/// The item of the bar a panel belongs to; empty for those without one.
+fn item_of(ask: Ask) -> str {
+    match ask {
+        .Player => "player"
+        .Volume => "sound"
+        .Usage => "usage"
+        .Vpn => "vpn"
+        .Inbox => "notes"
+        _ => ""
+    }
+}
+
+/// The middle of an item on the right, for the panel that opens under it.
+fn middle(scene: ui.Scene<Msg>, item: str) -> f32 {
+    let .Some(r) = scene.rect_of(ui.key("bar").child("plate").child("right").child("box").child(item)) else { return 0.0 }
+    r.x + r.w / 2.0
+}
+
+fn World.model(w: World, name: str) -> Option<Model> {
+    for m in w.monitors {
+        if m.name == name { let monitor = m.clone()
+            monitor.title = app_name(w.apps, m.title)
+            return .Some(Model { monitor: monitor, look: w.look, status: w.status.clone(), clock: w.clock.clone() }) }
+    }
+    .None
+}
+
+fn ask(command: str) -> Option<str> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let text: Option<str> = try request(command)
+    text
+}
+
+fn home(path: str) -> str needs { std.sys.Env } { "${std.sys.Env.var("HOME") ?? ""}/$path" }
+
+/// Reads everything from Hyprland. What it does not answer stays as it was.
+fn World.refresh(mut w: World) needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Fs, std.sys.Clock } {
+    let .Some(monitors) = ask("j/monitors") else { return }
+    let .Some(spaces) = ask("j/workspaces") else { return }
+    let .Some(clients) = ask("j/clients") else { return }
+    let order = read_order(small(home(".config/rice/settings.json")))
+    match try read_monitors(monitors, spaces, clients, order) {
+        .Ok(list) => {
+            if names(list) != names(w.monitors) { w.tries = 0 }
+            w.monitors = list
+            w.clients = clients
+            w.turn += 1
+        }
+        .Err(_) => ()
+    }
+}
+
+fn World.clock_now(mut w: World) needs { std.sys.Clock } {
+    match try std.time.local(std.sys.Clock.wall()) {
+        .Ok(t) => w.clock = clock_text(t)
+        .Err(_) => ()
+    }
+}
+
+const EMPTY_EVENT: ui.engine.HostEvent = ui.engine.HostEvent { kind: 0u32, mods: 0u32, a: 0, b: 0, t_ns: 0u64 }
+
+/// Draws if something changed, then takes in what the mouse did. False once the window is gone.
+fn Bar.round(mut b: Bar, wait_ms: u64) -> bool needs { ui.WindowHost } {
+    let kind = b.scene.step_host(b.face, mut b.win)
+    if !(kind is .Idle) || b.win.has_pending_submit() { let _ = b.win.present(mut b.scene, kind, b.scene.wants_frame()) }
+    let events: Vec<ui.engine.HostEvent> = Vec.filled(32, EMPTY_EVENT)
+    b.win.poll_inputs(wait_ms, mut events, mut b.scene, mut b.face, ui.OutlineText {})
+}
+
+/// Opens a bar on the output with this number. Only once it is there does Hyprland say which monitor that is.
+fn open_bar(mut others: Vec<Bar>, mut w: World, output: u32) -> Option<Bar> needs { ui.WindowHost, ui.WaylandHost, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let name = "rice-bar-$output-${w.serial}"
+    w.serial += 1
+    let win = ui.Window.open_layer(1280.0, HEIGHT, name, .Dark, .FloatingPanel {}, ui.WaylandOptions {
+        top: .Some(0), left: .Some(0), right: .Some(0)
+        exclusive_zone: HEIGHT.to_i32(), keyboard: .None, output: .Some(output)
+    })
+    if !win.is_open() { return .None }
+    let _ = win.font(TEXT_FACE, "Inter", 2)      // semibold
+    let blank = Model { monitor: Monitor { id: -1, name: "", focused: false, title: "", spaces: [] }, look: w.look, status: Status {}, clock: Clock { date: "", time: "" } }
+    let bar = Bar { monitor: "", win: win, scene: ui.Scene.new<Msg>(1280.0, HEIGHT), face: Face { model: blank, got: [] }, art: [], art_pt: 0.0 }
+    for _ in 0..40u64 {
+        if ask("j/layers") is .Some(layers) {
+            if layer_monitor(layers, name, w.pid) is .Some(monitor) {
+                bar.monitor = monitor
+                let (px, pt) = art_size(screen_scale(ask("j/monitors") ?? "", bar.monitor))
+                bar.art = load_art(mut bar.win, px)
+                bar.art_pt = pt
+                bar.art_px = px
+                return .Some(bar)
+            }
+        }
+        if !bar.round(25) { break }
+        for b in mut others { let _ = b.round(0) } // they go on meanwhile
+    }
+    bar.win.close()
+    .None
+}
+
+fn names(monitors: Vec<Monitor>) -> Vec<str> {
+    let out: Vec<str> = []
+    for m in monitors { out.push(m.name.clone()) }
+    out
+}
+
+fn covered(bars: Vec<Bar>, name: str) -> bool {
+    for b in bars { if b.monitor == name { return true } }
+    false
+}
+
+/// Tries in a row to open a missing bar. A new monitor or a closed bar starts the count again.
+const TRIES: u64 = 5
+
+/// A bar for every monitor that has none.
+fn cover(mut bars: Vec<Bar>, mut w: World) needs { ui.WindowHost, ui.WaylandHost, std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    if w.tries >= TRIES { return }
+    let counted = false
+    for output in 0..w.monitors.len() {
+        let missing = false
+        for m in w.monitors { if !covered(bars, m.name) { missing = true } }
+        if !missing { return }
+        if !counted { counted = true; w.tries += 1 }
+        let .Some(bar) = open_bar(mut bars, mut w, output.to_u32()) else { continue }
+        // the outputs may be numbered in another way than last time
+        if covered(bars, bar.monitor) { bar.win.close() } else { bars.push(move bar) }
+    }
+}
+
+/// Everything Hyprland has said since the last call. `.None` once it is gone.
+fn heard(socket: std.os.Fd, mut buffer: std.bytes.Bytes) -> Option<Vec<str>> needs { std.sys.Net } {
+    loop {
+        let n = std.sys.Net.recv(socket, mut buffer) catch {
+            std.sys.IoError { kind, .. } => {
+                if kind is .WouldBlock { break }
+                return .None
+            }
+        }
+        if n == 0 { return .None }
+    }
+    .Some(take_lines(mut buffer))
+}
+
+fn close_all(mut bars: Vec<Bar>) needs { ui.WindowHost } {
+    for b in mut bars { b.win.close() }
+}
+
+fn volume_command(by: i64) -> Vec<str> {
+    let step = if by > 0 { "$by%+" } else { "${-by}%-" }
+    ["wpctl", "set-volume", "-l", "1", "@DEFAULT_AUDIO_SINK@", step]
+}
+
+/// The launcher reads the apps, and again when some were installed; the bar only needs their names.
+fn World.take_apps(mut w: World, panel: Panel) {
+    if w.apps_mark == panel.launcher.apps_mark { return }
+    w.apps_mark = panel.launcher.apps_mark
+    w.apps = panel.launcher.apps.clone()
+}
+
+/// A program that ends with the bar, however that ends.
+fn helper(words: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = ["setpriv", "--pdeathsig", "TERM"]
+    for w in words { out.push(w.clone()) }
+    out
+}
+
+/// Hyprland's events. `.None` if it does not run.
+fn listen() -> Option<std.os.Fd> needs { std.sys.Env, std.sys.Unix, std.sys.Net } {
+    let .Some(path) = socket_path(".socket2.sock") else { return .None }
+    let socket = std.sys.Unix.connect(path) catch { std.sys.IoError { .. } => return .None }
+    std.sys.Net.set_nonblocking(socket, true) catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move socket); return .None } }
+    .Some(move socket)
+}
+
+fn run(move first: std.os.Fd, mut control: Control) -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    let socket = move first
+    defer { std.sys.Net.close_quiet(move socket) }
+    let w = World { monitors: [], look: Look.night(), status: Status {}, clock: Clock { date: "", time: "" }, serial: 0, pid: std.sys.Process.pid().to_i64(), tries: 0, apps: [], apps_mark: .None, clients: "", turn: 0 }
+    w.status.battery = read_battery(POWER)
+    w.clock_now()
+    w.refresh()
+
+    let tools = Tools.new(Commands.system())
+    defer { tools.close() }
+    let sound = Watcher.only(helper(["pactl", "subscribe"]), ["on sink #", "on server", "on source-output #"])
+    defer { sound.close() }
+    let player = Watcher.new(helper(player_news()))
+    defer { player.close() }
+    let notes = Watcher.new(helper(note_news()))
+    defer { notes.close() }
+    tools.ask(.Sound)
+    tools.ask(.Net)
+    tools.ask(.Bluetooth)
+
+    let panel = Panel.new(["/proc/self/exe", "icon"], ["/proc/self/exe", "calc"], ["/proc/self/exe", "clip"], ["/proc/self/exe", "thumb"], ["/proc/self/exe", "wall"])
+    defer { panel.close() }
+    w.take_apps(panel)
+
+    let walls = Walls.new()
+    defer { walls.close() }
+    let keeper = Keeper.new()
+    defer { keeper.close() }
+    let widgets = WidgetFeed.new()
+    defer { widgets.close() }
+    let prompt = PromptRun.new()
+    defer { prompt.close() }
+    let share = ShareRun.new(["/proc/self/exe", "thumb"], ["/proc/self/exe", "icon"])
+    defer { share.close() }
+    let tray = TrayRun.new()
+    defer { tray.close() }
+    let bars: Vec<Bar> = []
+    cover(mut bars, mut w)
+    if bars.is_empty() && !w.monitors.is_empty() { return 2 }
+
+    let buffer = std.bytes.Bytes.new()
+    let wake: Option<ui.FdWake> = .None
+    let called: Option<ui.FdWake> = .None
+    let dbus_wake: Option<ui.FdWake> = .None
+    let dbus_fd: i32 = -1
+    let tray_wake: Option<ui.FdWake> = .None
+    let tray_fd: i32 = -1
+    let woken = ""      // the monitor whose window waits for Hyprland's socket and for orders too
+    let volume: i64 = 0
+    let more = Feed.new()               // player, usage, VPN and notifications
+    defer { more.close() }
+    let hands = Activity.new()
+    let shone: Option<bool> = .None    // what the window frame was last told
+    defer { hands.close() }
+    let corner = Corner {}
+    let second = std.sys.Clock.now()
+    let seconds: u64 = 0
+    loop {
+        // Hyprland: everything that came at once is one change
+        let .Some(lines) = heard(socket, mut buffer) else {
+            // it drops who falls too far behind; if it ended, nobody answers any more
+            let .Some(next) = listen() else { close_all(mut bars); return 0 }
+            std.sys.Net.close_quiet(std.mem.replace(mut socket, move next))
+            buffer.clear()
+            woken = ""
+            w.refresh()
+            std.sys.Clock.sleep(std.time.millis(100))
+            continue
+        }
+        let refresh = false
+        for l in lines { if !(parse_event(l) is .Ignore) { refresh = true } }
+        if refresh { w.refresh() }
+
+        // orders from outside
+        for order in control.take() {
+            // a key or command opens it under its icon too, on the monitor in front
+            let front = for x in w.monitors { if x.focused { break x.name.clone() } } else { "" }
+            let item = item_of(order.ask)
+            let at: f32 = 0.0
+            if !item.is_empty() { for b in bars { if b.monitor == front { at = middle(b.scene, item) } } }
+            let left = order.ask is .Close && tray.shut()
+            control.answer(order.who, left || carry_out(order.ask, at, w, mut panel, mut walls, mut keeper, mut share))
+        }
+        if corner.arrived() is .Some(side) { let _ = panel.order(if side == .Left { Ask.Overview } else { Ask.Desktop }, w.look) }
+        for part in panel.round(w.look) { tools.ask(part) }
+        if std.mem.take(mut panel.asked) is .Some(wish) {
+            if !carry_out(wish, 0.0, w, mut panel, mut walls, mut keeper, mut share) { tell_user(if wish is .TunnelToggle { "Threadgate is not installed" } else { "That did not work" }) }
+        }
+        if prompt.round(w.look) { let _ = panel.order(.Close, w.look); share.cancel() }
+        share.round(w.look)
+        if tray.is_open() && (panel.is_open() || prompt.is_open() || share.is_open()) { let _ = tray.shut() }
+        tray.round(w.look)
+        if std.mem.take(mut panel.quick.leaving) { keeper.freeze(w) }
+        if std.mem.take(mut panel.shots.film) is .Some(what) { let _ = keeper.record(what) }
+        panel.shots.filming = keeper.is_filming()
+
+        // the system
+        if sound.changed() { tools.ask(.Sound); panel.heard(.Sound); more.soon(); keeper.heard_sound() }
+        if prompt.take_net_changed() { tools.ask(.Net); panel.heard(.Net) }
+        if player.changed() { more.soon() }
+        if notes.changed() { more.soon() }
+        let _ = tools.collect(mut w.status)
+        more.poll(mut w.status)
+        hands.poll(mut w.status)
+        if shone != .Some(w.status.active) {
+            shone = .Some(w.status.active)
+            let _ = ask(frame_light(w.status.active))
+        }
+        let now = std.sys.Clock.now()
+        if now - second >= SECOND {
+            second = now
+            seconds += 1
+            w.clock_now()
+            if seconds % 3 == 0 { shone = .None }   // a reload of Hyprland forgets the frame
+            if seconds % 30 == 0 {
+                // sound and network too, in case a change was missed or an answer took too long
+                w.status.battery = read_battery(POWER)
+                tools.ask(.Sound)
+                tools.ask(.Net)
+                tools.ask(.Bluetooth)
+            }
+            w.take_apps(panel)
+            cover(mut bars, mut w)
+            walls.cover(mut w)
+            keeper.tick(w)
+            w.status.filming = keeper.is_filming()
+            widgets.tick(w, keeper, walls.has_widgets())
+        }
+        for wmsg in walls.round(w.look, widgets.data) {
+            match wmsg {
+                .MediaPrev => launch(["playerctl", "previous"])
+                .MediaToggle => launch(["playerctl", "play-pause"])
+                .MediaNext => launch(["playerctl", "next"])
+                .OpenCalendar => { let _ = panel.order(.Calendar, w.look) }
+                .OpenUsage => { let _ = panel.order(.Usage, w.look) }
+                .OpenVpn => { let _ = panel.order(.Vpn, w.look) }
+                .Nothing => ()
+            }
+        }
+
+        // the bars
+        let overlay_open = panel.is_open() || prompt.is_open() || share.is_open() || tray.is_open()
+        if bars.is_empty() && overlay_open { continue }
+        if bars.is_empty() { std.sys.Clock.sleep(std.time.millis(200)); continue }
+        let cur_dbus = prompt.fd() ?? -1
+        let cur_tray = tray.fd() ?? -1
+        if woken != bars[0].monitor || cur_tray != tray_fd {
+            if tray_wake is .Some(old) { let o = old; o.close(); tray_wake = .None }
+            if cur_tray >= 0 { tray_wake = bars[0].win.watch_fd(cur_tray) }
+            tray_fd = cur_tray
+        }
+        if woken != bars[0].monitor || cur_dbus != dbus_fd {
+            if woken != bars[0].monitor {
+                if wake is .Some(old) { let o = old; o.close() }
+                wake = bars[0].win.watch_fd(socket.borrow().raw_fd())
+                if called is .Some(old) { let o = old; o.close() }
+                called = bars[0].win.watch_fd(control.fd())
+                woken = bars[0].monitor.clone()
+            }
+            if dbus_wake is .Some(old) { let o = old; o.close(); dbus_wake = .None }
+            if cur_dbus >= 0 { dbus_wake = bars[0].win.watch_fd(cur_dbus) }
+            dbus_fd = cur_dbus
+        }
+        if wake is .Some(f) { let _ = f.rearm() }
+        if called is .Some(f) { let _ = f.rearm() }
+        if dbus_wake is .Some(f) { let _ = f.rearm() }
+        if tray_wake is .Some(f) { let _ = f.rearm() }
+        let wait: u64 = if overlay_open { 0 } else if bars.len() == 1 { 100 } else { 25 }
+        // while a spring moves on one monitor, the others must not hold it up
+        let moving = walls.wants_frame() || for b in bars { if b.scene.wants_frame() { break true } } else { false }
+        let kept: Vec<Bar> = []
+        let round = std.mem.take(mut bars)
+        while !round.is_empty() {
+            let .Some(b) = round.try_remove(0) else { break }
+            let next = w.model(b.monitor)
+            if next is .Some(m) {
+                m.art = b.art.clone()
+                m.art_pt = b.art_pt
+                m.tray = !tray_signs(tray.items).is_empty()
+                m.open = if !m.monitor.focused { "" } else if tray.is_open() { tray.owner() } else { panel.owner() }
+                if b.face.model != m { b.face.model = m; b.scene.invalidate() }
+            }
+            if !b.round(if moving { 1 } else { wait }) { b.win.close(); woken = ""; w.tries = 0; continue }
+            for msg in std.mem.take(mut b.face.got) {
+                match msg {
+                    .Go { id } => { for c in focus_commands(b.monitor, id) { let _ = ask(c) } }
+                    .Network => panel.show(.Wifi, w.look, middle(b.scene, "net"))
+                    .Devices => panel.show(.Bluetooth, w.look, middle(b.scene, "bluetooth"))
+                    .Menu => { let _ = panel.order(.Quick, w.look) }
+                    .Calendar => { let _ = panel.order(.Calendar, w.look) }
+                    .Player => { let _ = panel.order_at(.Player, w.look, middle(b.scene, "player")) }
+                    .Usage => { let _ = panel.order_at(.Usage, w.look, middle(b.scene, "usage")) }
+                    .VpnWindow => { let _ = panel.order_at(.Vpn, w.look, middle(b.scene, "vpn")) }
+                    .Tray => tray.show_box(w.look, middle(b.scene, "tray"), b.art_px, b.art_pt)
+                    .Film => { let _ = keeper.record(.Screen) }
+                    .Update => launch(update_words())
+                    .Notes => { let _ = panel.order_at(.Inbox, w.look, middle(b.scene, "notes")) }
+                    .Volume => { let _ = panel.order_at(.Volume, w.look, middle(b.scene, "sound")) }
+                    .VolumeStep { up, fine } => {
+                        let by: i64 = if fine { 1 } else { 5 }
+                        volume = std.num.clamp(if up { volume + by } else { volume - by }, -10, 10)
+                    }
+                }
+            }
+            kept.push(move b)
+        }
+        bars = kept
+        if volume != 0 && tools.act(volume_command(volume)) { volume = 0 }
+    }
+}
+
+/// Carries out an order from outside or of the launcher. False if that was not possible.
+fn carry_out(ask: Ask, at: f32, w: World, mut panel: Panel, mut walls: Walls, mut keeper: Keeper, mut share: ShareRun) -> bool needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    match ask {
+        .Surprise => { walls.surprise(); return true }
+        .TunnelToggle => return keeper.toggle_vpn()
+        .Clip => return keeper.clip()
+        .Record { what } => { let _ = panel.order(.Close, w.look); return keeper.record(what) }
+        .Share { path } => { let _ = panel.order(.Close, w.look); return share.open_request(path, w.apps, w.look) }
+        .Close => share.cancel()
+        _ => ()
+    }
+    panel.order_at(ask, w.look, at)
+}
+
+fn say(text: str) needs { std.sys.Stdio } { std.sys.Stdio.eprintln("rice-shell: $text") }
+
+fn control_path(dir: str) -> str { "$dir/rice-shell.sock" }
+
+fn start_shell() -> u8 needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    let .Some(dir) = std.sys.Env.var("XDG_RUNTIME_DIR") else { say("XDG_RUNTIME_DIR is not set"); return 2 }
+    if std.sys.Env.var("WAYLAND_DISPLAY") is .None { say("no Wayland display"); return 2 }
+    let got = std.sys.Fs.try_lock_path("$dir/rice-shell") catch { std.sys.IoError { .. } => { say("cannot write to $dir"); return 2 } }
+    let .Some(lock) = move got else { say("already running"); return 3 }
+    defer { lock.release() }
+    let .Some(socket) = listen() else { say("Hyprland does not answer"); return 2 }
+    let .Some(control) = Control.open(control_path(dir)) else {
+        std.sys.Net.close_quiet(move socket)
+        say("cannot listen in $dir")
+        return 2
+    }
+    defer { control.close() }
+    run(move socket, mut control)
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+        let args = std.os.args()
+        if args.is_empty() { return start_shell() }
+        if args[0] == "--version" {
+            std.sys.Stdio.write_out("$VERSION\n") catch { std.sys.IoError { .. } => return 1 }
+            return 0
+        }
+        if args.len() == 2 && args[0] == "calc" { return calc.run(args[1]) }
+        if args.len() == 1 && args[0] == "load" { return print_load(true) }
+        if args.len() == 2 && args[0] == "load" && args[1] == "apps" { return print_load(false) }
+        if args.len() == 1 && args[0] == "card" { return print_card() }
+        if args.len() == 3 && args[0] == "card" { return set_card(args[1], args[2]) }
+        if args.len() == 3 && args[0] == "end" { return end_app(args[1], args[2]) }
+        if args.len() == 2 && args[0] == "icon" { return print_icon(args[1]) }
+        if args.len() == 2 && args[0] == "clip" { return print_clip(args[1]) }
+        if args.len() == 2 && args[0] == "thumb" { return print_thumb(args[1]) }
+        if args.len() == 2 && args[0] == "wall" { return print_wall(args[1]) }
+        if args.len() == 5 && args[0] == "paper" { return print_paper(args[1], whole_big(args[2]), whole_big(args[3]), args[4]) }
+        if args[0] == "mockup" {
+            let which: u64 = if args.len() >= 2 && args[1] != "--headless-render" { whole_big(args[1]) } else { 1 }
+            let out = ""
+            for i in 1..args.len() { if args[i] == "--headless-render" && i + 1 < args.len() { out = args[i + 1].clone() } }
+            return run_mockup(if which >= 1 && which <= 3 { which } else { 1 }, out)
+        }
+        if args[0] == "shot" {
+            if args.len() == 2 && shot_mode(args[1]) is .Some(mode) {
+                // no panel of ours belongs in the picture
+                if std.sys.Env.var("XDG_RUNTIME_DIR") is .Some(dir) {
+                    if tell(control_path(dir), ["close"]) == 0 { std.sys.Clock.sleep(std.time.millis(200)) }
+                }
+                return run_shot(mode)
+            }
+            std.sys.Stdio.eprintln("usage: rice-shell shot copy|edit|text|save|screen")
+            return 2
+        }
+        if parse_ask(std.text.join(args, " ")) is .Some(_) {
+            let .Some(dir) = std.sys.Env.var("XDG_RUNTIME_DIR") else { return 1 }
+            return tell(control_path(dir), args)
+        }
+        std.sys.Stdio.eprintln("usage: rice-shell [--version | launcher [files | emoji] | quick | player | volume | clipboard | shots | calendar | usage | vpn | notifications | tasks | overview | desktop | switch next/previous/take | settings | wallpaper random | night | output | awake | vpn toggle | record [area | gif] | clip | share FILE | shot MODE | calc TEXT | load | end quit/force KEY | card [power WATTS/default | fan auto/cool/full]]")
+    }
+    2
+}

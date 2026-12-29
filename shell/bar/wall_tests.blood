@@ -1,0 +1,27 @@
+namespace bar
+
+test "each monitor has its picture, others take the main one's" {
+    let s = "{\"barLogo\": \"\\udb82\\udcc7\", \"primary\": \"DP-1\", \"wallpapers\": {\"DP-2\": \"/b\", \"DP-1\": \"/a\"}}"
+    assert wall_of(s, "DP-2") == "/b" && wall_of(s, "HDMI") == "/a" && wall_of("{}", "DP-1") == ""
+}
+
+test "choosing a picture leaves the other monitor alone" {
+    let s = "{\"dark\": true, \"primary\": \"DP-1\", \"wallpapers\": {\"DP-1\": \"/a\"}}"
+    let .Some(one) = with_wall(s, ["DP-1", "DP-2"], "/x \"y\"", "DP-2") else { assert false; return }
+    assert wall_of(one, "DP-1") == "/a" && wall_of(one, "DP-2") == "/x \"y\"" && one.contains("\"dark\": true")
+    let .Some(all) = with_wall(s, ["DP-1", "DP-2"], "/z", "") else { assert false; return }
+    assert wall_of(all, "DP-1") == "/z" && wall_of(all, "DP-2") == "/z"
+    assert with_wall("", ["DP-1"], "/z", "") is .None
+}
+
+test "a picture is cut and averaged" {
+    // 4 x 2: the left half black, the right half white; made 2 x 1
+    let p: Vec<u8> = []
+    for _ in 0..2u64 { for x in 0..4u64 { for _ in 0..3u64 { p.push(if x < 2 { 0u8 } else { 255u8 }) }; p.push(255u8) } }
+    assert cut_to(p, 4, 2, 2, 1) == [0u8, 0, 0, 255, 255, 255, 255, 255]
+    // the middle square of it
+    assert cut_to(p, 4, 2, 2, 2) == [0u8, 0, 0, 255, 255, 255, 255, 255, 0, 0, 0, 255, 255, 255, 255, 255]
+    // three pixels out of four: the middle one is half and half
+    let three = cut_to(p, 4, 2, 3, 1)
+    assert three[0] == 0u8 && three[4] == 128u8 && three[8] == 255u8
+}

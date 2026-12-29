@@ -1,0 +1,171 @@
+/// The panels. One at a time is open; each is one more window in the loop of main.blood.
+namespace bar
+
+pub linear struct Panel { launcher: LauncherRun, quick: QuickRun, clips: ClipsRun, shots: ShotsRun, calendar: CalendarRun, usage: UsageRun, vpn: VpnRun, inbox: InboxRun, overview: OverviewRun, settings: SettingsRun, switcher: SwitcherRun, tasks: TasksRun, asked: Option<Ask>, at: f32 }
+
+/// `icon`, `calculator`, `pictures`, `windows` and `walls` are this program's own commands.
+pub fn Panel.new(move icon: Vec<str>, move calculator: Vec<str>, move pictures: Vec<str>, move windows: Vec<str>, move walls: Vec<str>) -> Panel needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    Panel { launcher: LauncherRun.new(icon, calculator), quick: QuickRun.new(), clips: ClipsRun.new(pictures), shots: ShotsRun.new(), calendar: CalendarRun.new(), usage: UsageRun.new(), vpn: VpnRun.new(), inbox: InboxRun.new(), overview: OverviewRun.new(windows), settings: SettingsRun.new(walls), switcher: SwitcherRun.new(["/proc/self/exe", "thumb"], ["/proc/self/exe", "icon"]), tasks: TasksRun.new(["/proc/self/exe", "icon"]), asked: .None, at: 0.0 }
+}
+
+pub fn Panel.is_open(p: Panel) -> bool { p.launcher.is_open() || p.quick.is_open() || p.clips.is_open() || p.shots.is_open() || p.calendar.is_open() || p.usage.is_open() || p.vpn.is_open() || p.inbox.is_open() || p.overview.is_open() || p.settings.is_open() || p.switcher.is_open() || p.tasks.is_open() }
+
+/// The item of the bar that the open panel belongs to; empty for those without one.
+pub fn Panel.owner(p: Panel) -> str {
+    if p.calendar.is_open() { return "clock" }
+    if p.usage.is_open() { return "usage" }
+    if p.vpn.is_open() { return "vpn" }
+    if p.inbox.is_open() { return "notes" }
+    if p.quick.is_open() { return p.quick.owner() }
+    ""
+}
+
+/// As `order`, with the panel under the point `at` of the bar.
+pub fn Panel.order_at(mut p: Panel, ask: Ask, look: Look, at: f32) -> bool needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    p.at = at
+    let done = p.order(ask, look)
+    p.at = 0.0
+    done
+}
+
+/// Orders that leave an open panel alone.
+fn quiet_order(ask: Ask) -> bool { ask is .Night || ask is .Output || ask is .Awake }
+
+/// Carries out an order. False if that was not possible.
+pub fn Panel.order(mut p: Panel, ask: Ask, look: Look) -> bool needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    // first: Alt is let go all the time, and that must not close a panel
+    if ask is .Take { p.switcher.take(); return true }
+    if ask is .Switch { forward } {
+        if !p.switcher.is_active() { let _ = p.order(.Close, look); p.switcher.apps = p.launcher.apps.clone() }
+        return p.switcher.step(forward)
+    }
+    let switching = p.switcher.is_active()
+    if !quiet_order(ask) { p.switcher.cancel() }
+    if !(ask is .Calendar) && !quiet_order(ask) && !(ask is .Close) { p.calendar.shut() }
+    if !(ask is .Usage) && !quiet_order(ask) && !(ask is .Close) { p.usage.shut() }
+    if !(ask is .Vpn) && !quiet_order(ask) && !(ask is .Close) { p.vpn.shut() }
+    if !(ask is .Inbox) && !quiet_order(ask) && !(ask is .Close) { p.inbox.shut() }
+    if !(ask is .Overview) && !quiet_order(ask) && !(ask is .Close) { p.overview.shut() }
+    if !(ask is .Tasks) && !quiet_order(ask) && !(ask is .Close) { p.tasks.shut() }
+    if !(ask is .Settings { .. }) && !quiet_order(ask) && !(ask is .Close) { p.settings.shut() }
+    match ask {
+        .Launcher { files } => { p.quick.shut(); p.clips.shut(); p.shots.shut(); p.launcher.toggle(files, look) }
+        .Emoji => { p.quick.shut(); p.clips.shut(); p.shots.shut(); p.launcher.toggle_emoji(look) }
+        .Quick => { p.launcher.shut(); p.clips.shut(); p.shots.shut(); p.quick.at = 0.0; p.quick.toggle(look) }
+        .Player => { p.launcher.shut(); p.clips.shut(); p.shots.shut(); p.quick.at = p.at; p.quick.toggle_alone(.Player, look) }
+        .Volume => { p.launcher.shut(); p.clips.shut(); p.shots.shut(); p.quick.at = p.at; p.quick.toggle_alone(.Volume, look) }
+        .Night => { p.quick.switch_night(); true }
+        .Output => { p.quick.cycle_output(); true }
+        .Close => {
+            let open = p.is_open() || switching
+            p.launcher.shut()
+            p.quick.shut()
+            p.clips.shut()
+            p.shots.shut()
+            p.calendar.shut()
+            p.usage.shut()
+            p.vpn.shut()
+            p.inbox.shut()
+            p.overview.shut()
+            p.settings.shut()
+            p.tasks.shut()
+            open
+        }
+        .Clipboard => { p.launcher.shut(); p.quick.shut(); p.shots.shut(); p.clips.toggle(look) }
+        .Shots => { p.launcher.shut(); p.quick.shut(); p.clips.shut(); p.shots.toggle(look) }
+        .Calendar => { p.launcher.shut(); p.quick.shut(); p.clips.shut(); p.shots.shut(); p.calendar.toggle(look) }
+        .Usage => { p.launcher.shut(); p.quick.shut(); p.clips.shut(); p.shots.shut(); p.usage.toggle(look, p.at) }
+        .Vpn => { p.launcher.shut(); p.quick.shut(); p.clips.shut(); p.shots.shut(); p.vpn.toggle(look, p.at) }
+        .Overview => { p.launcher.shut(); p.quick.shut(); p.clips.shut(); p.shots.shut(); p.overview.toggle(look) }
+        .Tasks => { p.launcher.shut(); p.quick.shut(); p.clips.shut(); p.shots.shut(); p.tasks.toggle(look, p.launcher.apps) }
+        .Inbox => { p.launcher.shut(); p.quick.shut(); p.clips.shut(); p.shots.shut(); p.inbox.toggle(look, p.at) }
+        .Settings { page } => { p.launcher.shut(); p.quick.shut(); p.clips.shut(); p.shots.shut(); p.settings.toggle(look, page) }
+        .Desktop => {
+            p.launcher.shut()
+            p.quick.shut()
+            p.clips.shut()
+            p.shots.shut()
+            show_desktop()
+        }
+        .Switch { .. } => true     // both handled above
+        .Take => true
+        .Awake => { launch(["sh", "-c", AWAKE_TOLD]); true }
+        .Surprise => false         // main.blood does these
+        .TunnelToggle => false
+        .Record { .. } => false
+        .Clip => false
+        .Share { .. } => false
+    }
+}
+
+/// The quick panel with a list open, as a click in the bar asks for it.
+pub fn Panel.show(mut p: Panel, shown: Shown, look: Look, at: f32) needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    p.switcher.cancel()
+    p.launcher.shut()
+    p.clips.shut()
+    p.shots.shut()
+    p.calendar.shut()
+    p.usage.shut()
+    p.vpn.shut()
+    p.inbox.shut()
+    p.overview.shut()
+    p.settings.shut()
+    p.tasks.shut()
+    p.quick.alone = .No
+    p.quick.at = at
+    let _ = p.quick.show(look, shown)
+}
+
+/// Something in the system is different.
+pub fn Panel.heard(mut p: Panel, part: Part) needs { std.sys.Process, std.sys.Clock } { p.quick.heard(part) }
+
+/// One turn of the loop. Waits a little for keys if a panel is open. The parts that a panel has changed.
+pub fn Panel.round(mut p: Panel, look: Look) -> Vec<Part> needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    p.launcher.round(look)
+    p.clips.round(look)
+    p.shots.round(look)
+    p.calendar.round(look)
+    p.usage.round(look)
+    p.vpn.round(look)
+    p.inbox.round(look)
+    p.overview.round(look)
+    p.settings.round(look)
+    p.tasks.round(look)
+    p.switcher.round(look)
+    let parts = p.quick.round(look)
+    if p.quick.take_wanted() is .Some(tool) {
+        let ask: Ask = match tool { .Shot => .Shots, .Clips => .Clipboard, .Tasks => .Tasks, .Settings => Ask.Settings { page: .Wallpaper }, _ => .Close }
+        let _ = p.order(ask, look)
+    }
+    if std.mem.take(mut p.launcher.wanted) is .Some(act) {
+        match act {
+            .Order { ask } => p.asked = .Some(ask)     // main.blood does some of these
+            .Leave { what } => p.quick.leave(what)
+            .End { key, name, force } => p.tasks.waiting.push(Ending { key: key.clone(), name: name.clone(), force: force })
+            _ => ()
+        }
+    }
+    parts
+}
+
+pub fn Panel.close(move p: Panel) needs { ui.WindowHost, std.sys.Process } {
+    let Panel { launcher, quick, clips, shots, calendar, usage, vpn, inbox, overview, settings, switcher, tasks, .. } = move p
+    tasks.close()
+    switcher.close()
+    settings.close()
+    overview.close()
+    inbox.close()
+    usage.close()
+    vpn.close()
+    calendar.close()
+    launcher.close()
+    quick.close()
+    clips.close()
+    shots.close()
+}
+
+fn show_desktop() -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let .Some(monitors) = ask("j/monitors") else { return false }
+    for command in desktop_commands(monitors, ask("j/cursorpos") ?? "") { let _ = ask(command) }
+    true
+}

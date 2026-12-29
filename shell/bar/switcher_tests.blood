@@ -1,0 +1,24 @@
+namespace bar
+
+const OPEN: str = "[{\"address\":\"0x2\",\"title\":\"two\",\"class\":\"b\",\"focusHistoryID\":1},{\"address\":\"0x1\",\"title\":\"one\",\"class\":\"a\",\"focusHistoryID\":0},{\"address\":\"0x3\",\"class\":\"gone\",\"mapped\":false,\"focusHistoryID\":2}]"
+
+test "the windows as they were used, and where the first Tab lands" {
+    let w = read_choices(OPEN)
+    assert w.len() == 2 && w[0].address == "0x1" && w[1].address == "0x2"
+    assert first_choice(w, "{\"address\":\"0x1\"}", false) == 1
+    assert first_choice(w, "{}", false) == 0
+    assert first_choice(w, "{}", true) == 1
+}
+
+test "round the end, and the choice stays when the list changes" {
+    assert around(1, true, 2) == 0 && around(0, false, 3) == 2 && around(0, true, 0) == 0
+    let w = read_choices(OPEN)
+    assert kept_choice(w, "0x2", 0) == 1
+    assert kept_choice(w, "0x9", 5) == 1
+}
+
+test "what Alt + Tab says to the shell" {
+    assert parse_ask("switch next") == .Some(Ask.Switch { forward: true })
+    assert parse_ask("switch previous") == .Some(Ask.Switch { forward: false })
+    assert parse_ask("switch take") == .Some(.Take)
+}

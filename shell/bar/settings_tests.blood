@@ -1,0 +1,51 @@
+namespace bar
+
+test "modes are rounded, sorted and listed once" {
+    let modes = tidy_modes(["1920x1080@60.00Hz", "2560x1440@59.95Hz", "2560x1440@239.97Hz", "2560x1440@60.00Hz"])
+    assert modes == ["2560x1440@240", "2560x1440@60", "1920x1080@60"]
+    assert sizes_of(modes) == ["2560x1440", "1920x1080"]
+    assert rates_of(modes, "2560x1440@60") == ["2560x1440@240", "2560x1440@60"]
+}
+
+test "only scales that give whole points" {
+    let s = scales_of("2560x1440@240")
+    assert s.contains(120) && s.contains(160) && !s.contains(100) == false
+    assert scales_of("nonsense") == [120]
+}
+
+test "monitors keep the saved order and choices" {
+    let found = "[{\"name\":\"DP-1\",\"width\":2560,\"height\":1440,\"refreshRate\":240.0,\"x\":1296,\"scale\":1.0,\"availableModes\":[\"2560x1440@240.00Hz\"]},{\"name\":\"DP-2\",\"width\":1920,\"height\":1080,\"refreshRate\":60.0,\"x\":0,\"scale\":0.83333,\"transform\":1,\"availableModes\":[]}]"
+    let d = read_screens_setup(found, "{\"monitors\":[{\"name\":\"DP-1\",\"mode\":\"2560x1440@165\",\"scale\":1.25,\"rotation\":0}]}")
+    assert d.len() == 2
+    assert d[0].name == "DP-1" && d[0].mode == "2560x1440@165" && d[0].scale == 150
+    assert d[1].name == "DP-2" && d[1].scale == 100 && d[1].turn == 1
+    assert screens_json(d).starts_with("[{\"mode\":\"2560x1440@165\",\"name\":\"DP-1\",\"rotation\":0,\"scale\":1.25},")
+}
+
+test "one key of the settings changes and the rest stays" {
+    let out = with_key("{\n \"a\": [1, {\"b\": 2}],\n \"vrr\": false, \"name\": \"x y\"\n}", "vrr", "true")
+    assert out == .Some("{\n  \"a\": [1, {\"b\": 2}],\n  \"vrr\": true,\n  \"name\": \"x y\"\n}\n")
+    assert with_key("{}", "primary", "\"DP-1\"") == .Some("{\n  \"primary\": \"DP-1\"\n}\n")
+    assert with_key("", "vrr", "true") is .None
+    assert with_key("{\"a\": ", "vrr", "true") is .None
+}
+
+test "shortcuts by group, with their keys" {
+    let b = read_binds("[{\"modmask\":64,\"key\":\"comma\",\"description\":\"Desktop: Settings\"},{\"modmask\":65,\"key\":\"q\",\"description\":\"Apps: Terminal\"},{\"modmask\":0,\"key\":\"x\",\"description\":\"\"},{\"modmask\":64,\"key\":\"d\",\"description\":\"Desktop: Panel\"}]")
+    assert b.len() == 3
+    assert b[0].group == "Desktop" && b[0].what == "Settings" && b[0].keys == "Super + ,"
+    assert b[1].what == "Panel"
+    assert b[2].keys == "Super + Shift + Q"
+}
+
+test "sound devices without the monitors, and wallpapers only pictures" {
+    let d = read_devs("[{\"name\":\"a\",\"description\":\"Box\"},{\"name\":\"a.monitor\",\"description\":\"Mon\"}]", "a")
+    assert d.len() == 1 && d[0].on && d[0].title == "Box"
+    assert read_walls("/x/a.PNG\n/x/readme.txt\n/x/b.webp\n") == ["/x/a.PNG", "/x/b.webp"]
+}
+
+test "a preview is the middle of the picture" {
+    let pixels: Vec<u8> = Vec.filled(4 * 4 * 4, 200u8)
+    let out = wall_cut(pixels, 4, 4)
+    assert out.len() == 320 * 180 * 4 && out[0] == 200u8 && out[3] == 255u8
+}

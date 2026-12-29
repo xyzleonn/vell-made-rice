@@ -1,0 +1,72 @@
+namespace bar
+
+test "games are known by their class" {
+    for yes in ["steam_app_730", "cs2", "osu!", "Minecraft 1.21", "Game.exe", "hollow.x86_64", "gamescope"] { assert is_game(yes) }
+    for no in ["minecraft-launcher", "steam", "Battle.net.exe", "epicgameslauncher.exe", "steamwebhelper.exe", "firefox", ""] { assert !is_game(no) }
+}
+
+test "minutes since 1970" {
+    assert minutes_of("1970-01-01T00:00") == .Some(0)
+    assert minutes_of("2024-02-29T12:30:00") == .Some((19782 * 24 + 12) * 60 + 30)
+    assert (minutes_of("2027-01-01T00:05") ?? 0) - (minutes_of("2026-12-31T23:55") ?? 0) == 10
+    assert (minutes_of("2028-03-01T00:00") ?? 0) - (minutes_of("2028-02-28T00:00") ?? 0) == 2880
+    assert minutes_of("soon") is .None && minutes_of("") is .None && minutes_of("2026-13-01T00:00") is .None
+}
+
+test "an event is told once and in time" {
+    let json = "{\"events\": [{\"uid\": \"a\", \"title\": \"Call\", \"start\": \"2026-12-28T18:10:00\", \"extra\": 1}, {\"uid\": \"b\", \"start\": \"2026-12-28T18:11:00\"}, {\"uid\": \"c\", \"start\": \"2026-12-28T18:05:00\", \"allDay\": true}]}"
+    let .Some(all) = read_dates(json) else { assert false; return }
+    let now = due(all, "2026-12-28T18:00", 10, [])
+    assert now.len() == 1 && now[0].title == "Call"
+    assert due(all, "2026-12-28T18:00", 10, [date_key(now[0])]).is_empty()
+    assert due(all, "2026-12-28T18:13", 10, []).is_empty()
+}
+
+test "a full disk is told once a day" {
+    let df = "Filesystem Used Avail 1B-blocks Mounted on\ntmpfs 1 1 2 /tmp\n/dev/nvme0n1p2 95 5 100 /\n/dev/nvme0n1p2 95 5 100 /home\n/dev/sda1 50 50 100 /mnt/My Disk\n/dev/sdb1 99 1 100 /boot\n"
+    let disks = read_disks(df)
+    assert disks.len() == 2 && disks[0].name == "System" && disks[1].name == "My Disk"
+    let (warn, told) = full(disks, std.Map.new(), 90, 1000)
+    assert warn.len() == 1 && warn[0].name == "System"
+    assert full(disks, told, 90, 2000).0.is_empty()
+    assert full(disks, told, 90, 1000 + 86400).0.len() == 1
+    let (_, better) = full([Disk { name: "System", used: 80, free: 20, total: 100 }], told, 90, 2000)
+    assert better.is_empty()
+}
+
+test "heat counts at the third look" {
+    let h = Heat {}
+    assert !h.look(91, 90) && !h.look(92, 90) && h.look(90, 90) && !h.look(95, 90)
+    assert !h.look(0, 90) && !h.look(88, 90)
+    assert !h.look(91, 90) && !h.look(91, 90) && !h.look(91, 90)
+    assert !h.look(85, 90)
+    assert !h.look(91, 90) && !h.look(91, 90) && h.look(91, 90)
+}
+
+test "rain that is coming" {
+    let sky = "{\"current\": {\"time\": \"2026-12-28T14:15\", \"weather_code\": 3}, \"hourly\": {\"time\": [\"2026-12-28T14:00\", \"2026-12-28T15:00\", \"2026-12-28T16:00\", \"2026-12-28T17:00\"], \"weather_code\": [61, 3, 73, 95], \"precipitation_probability\": [90, 90, 70, 99]}}"
+    assert rain(sky) == .Some(("Snow", "16:00", 70))
+    assert rain(sky.replace("\"weather_code\": 3}", "\"weather_code\": 61}")) is .None
+    assert rain(sky.replace("[90, 90, 70, 99]", "[90, 90, 50, 99]")) is .None
+    assert rain("") is .None
+}
+
+test "the equalizer needs ten gains" {
+    let s = std.json.decode<KeepSettings>("{\"equalizer\": {\"a\": {\"on\": true, \"gains\": [6, 5.5, 3, 0, 0, 0, 0, 0, 0, 0]}, \"b\": {\"on\": false, \"gains\": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]}, \"c\": {\"on\": true, \"gains\": [99, 0, 0, 0, 0, 0, 0, 0, 0, 0]}, \"flat\": {\"on\": true, \"gains\": [0, 0, 0, 0, 0, 0, 0, 0, 0, 0]}}}") catch { std.json.Bad { .. } => { assert false; return } }
+    assert curve_for(s.equalizer, "a").contains("5.5") && curve_for(s.equalizer, "b") == "" && curve_for(s.equalizer, "c") == "" && curve_for(s.equalizer, "flat") == "" && curve_for(s.equalizer, "x") == ""
+}
+
+fn some_app(id: str, class: str) -> App { App { id: id.clone(), name: id.clone(), generic: "", words: "", icon: "", exec: [id.clone()], dir: "", terminal: false, class: class.clone() } }
+
+test "the session keeps each app once, terminals all" {
+    let clients = "[{\"class\": \"foot\", \"pid\": 1, \"at\": [900, 0], \"focusHistoryID\": 0, \"workspace\": {\"id\": 1, \"name\": \"1\"}}, {\"class\": \"foot\", \"pid\": 2, \"at\": [0, 0], \"focusHistoryID\": 3, \"workspace\": {\"id\": 1, \"name\": \"1\"}}, {\"class\": \"Spotify\", \"pid\": 3, \"at\": [0, 0], \"focusHistoryID\": 1, \"floating\": true, \"workspace\": {\"id\": 6, \"name\": \"6\"}}, {\"class\": \"Spotify\", \"pid\": 4, \"at\": [5, 0], \"focusHistoryID\": 2, \"workspace\": {\"id\": 6, \"name\": \"6\"}}, {\"class\": \"cs2\", \"pid\": 5, \"at\": [0, 0], \"workspace\": {\"id\": 2, \"name\": \"2\"}}]"
+    let windows = standing(clients, "[]")
+    assert windows.len() == 5 && windows[0].pid == 2 && windows[1].pid == 1
+    let apps: Vec<App> = [some_app("foot", ""), some_app("spotify-launcher", "spotify")]
+    let kept = worth_keeping(windows, ["/a", "/b", "", "", ""], apps, "foot")
+    assert kept.len() == 3 && kept[0].dir == "/a" && kept[1].dir == "/b"
+    assert kept[2].id == "spotify-launcher" && kept[2].place == "float" && kept[2].workspace == 6
+    let json = reopen_json(kept, apps, "foot")
+    assert json.contains("\"spotify-launcher\"") && json.contains("\"/b\"")
+    assert reopen_json(kept, [], "foot") == ""
+}

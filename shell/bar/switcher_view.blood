@@ -1,0 +1,58 @@
+/// How Alt + Tab looks: a box of windows in the middle of the screen.
+namespace bar
+
+const SWITCH_W: f32 = 236.0
+const SWITCH_H: f32 = 132.0    // of the picture
+const SWITCH_ROW: u64 = 5         // in a row
+const SWITCH_MARK: f32 = 18.0       // the app's icon next to the title
+
+pub fn draw_switcher(s: Switcher, mut v: ui.View<Pick>) {
+    let no = ui.Mods {}
+    v.key(ui.KeyIn.F { n: 24 }, no, .Begin)
+    v.key(.Escape, no, .Cancel)
+    v.key(.Enter, no, .Take)
+    v.key(.Right, no, .Step { forward: true })
+    v.key(.Left, no, .Step { forward: false })
+    v.key(.Tab, no, .Step { forward: true })
+    v.key(.Tab, ui.Mods { shift: true }, .Step { forward: false })
+
+    let l = s.look
+    let box = v.style(dialog_plate(l, 1.0, 0.5))
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("ground", ui.Box { w: .Fill, h: .Fill }) { mut v => v.on_click(.Cancel) }
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.on_click(.Cancel)
+            v.col("panel", ui.Box { w: .Hug, h: .Hug, gap: SPACE, pad: ui.Insets.xy(SPACE, SPACE), style: box }) { mut v =>
+                v.on_click(.Nothing)
+                for row in 0..(s.choices.len() + SWITCH_ROW - 1) / SWITCH_ROW {
+                    v.row("row$row", ui.Box { w: .Hug, h: .Hug, gap: SPACE }) { mut v =>
+                        for i in row * SWITCH_ROW..std.num.min(s.choices.len(), (row + 1) * SWITCH_ROW) { card_view(s, i, mut v) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn card_view(s: Switcher, i: u64, mut v: ui.View<Pick>) {
+    let l = s.look
+    let c = s.choices[i].clone()
+    let chosen = s.index == i
+    let card = v.style(ui.Style { radius: ROUND, border: .Some(l.text.with_alpha(if chosen { 0.5 } else { 0.0 })), border_w: LINE, ..soft(l, chosen) })
+    let title = small_style(mut v, if chosen { l.text } else { l.muted }, false)
+    v.col("card${c.address}", ui.Box { w: .Hug, h: .Hug, gap: HALF, pad: ui.Insets.xy(SPACE, SPACE), style: card }) { mut v =>
+        v.on_click(.At { index: i })
+        let icon = s.icons.lookup(c.icon) ?? ui.ImageId.none()
+        v.col("picture", ui.Box { w: .Fixed(SWITCH_W), h: .Fixed(SWITCH_H), align: .Center, justify: .Center }) { mut v =>
+            let picture = s.pictures.lookup(c.shot) ?? ui.ImageId.none()
+            if !picture.is_none() {
+                v.image("shot", ui.Size { w: SWITCH_W, h: SWITCH_H }, picture)
+            } else if !icon.is_none() { v.image("big", ui.Size { w: 48.0, h: 48.0 }, icon) }
+        }
+        v.row("name", ui.Box { w: .Fixed(SWITCH_W), h: .Hug, gap: SPACE, align: .Center }) { mut v =>
+            if !icon.is_none() { v.image("mark", ui.Size { w: SWITCH_MARK, h: SWITCH_MARK }, icon) }
+            let words = if c.title.is_empty() { c.name.clone() } else { c.title.clone() }
+            v.text_box("title", short(words, 28), .Fixed(SWITCH_W - SWITCH_MARK - SPACE), .Fixed(17.0), title)
+        }
+    }
+}

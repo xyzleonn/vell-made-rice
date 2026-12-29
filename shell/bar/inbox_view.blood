@@ -1,0 +1,76 @@
+/// How the notifications look: cards under each other, no box around them.
+namespace bar
+
+const CARD_W: f32 = 360.0
+const MOST_NOTES: u64 = 7     // more wait below
+
+/// Moves what stays when a card goes, and lets the card that goes fade.
+const CLOSE_UP: ui.motion.Spring = ui.motion.Spring { duration: 0.34, bounce: 0.3 }
+
+pub fn draw_inbox(inbox: Inbox, mut v: ui.View<Press>) {
+    let no = ui.Mods {}
+    v.key(ui.KeyIn.F { n: 24 }, no, .Begin)
+    v.key(.Escape, no, .Close)
+
+    let l = inbox.look
+    let open = v.spring("open", if inbox.begun && !inbox.leaving { 1.0 } else { 0.0 }, ui.motion.POP)
+    let bare = v.style(menu_plate(l, open, if inbox.at > 0.0 { 0.5 } else { 1.0 }))
+    let clear = v.style(ui.Style { hover_bg: .Some(l.text.with_alpha(0.03)), pressed_opacity: .Some(0.6), ..menu_plate(l, open, if inbox.at > 0.0 { 0.5 } else { 1.0 }) })
+    let strong = words_style(mut v, l.text)
+    let words = small_style(mut v, l.text, false)
+    let quiet = small_style(mut v, l.muted, false)
+    let shut = v.style(ui.Style { opacity: 0.6, hover_opacity: .Some(1.0), ..soft(l, false) })
+
+    let moved = v.style(ui.Style { animate: true, fade_enter: true, fade_exit: true, transition: .Curve(CLOSE_UP) })
+
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("ground", ui.Box { w: .Fill, h: .Fill }) { mut v => v.on_click(.Close) }
+        v.col("place", ui.Box { w: .Fill, h: .Hug, align: if inbox.at > 0.0 { .Start } else { .End }, pad: ui.Insets { left: if inbox.at > 0.0 { under(inbox.at, CARD_W, v.width()) } else { EDGE }, top: HEIGHT + INSET - 16.0 * (1.0 - open), right: EDGE, bottom: 0.0, specified: true } }) { mut v =>
+            v.on_click(.Close)
+            v.col("stack", ui.Box { w: .Fixed(CARD_W), h: .Hug, gap: SPACE, align: .End }) { mut v =>
+                match inbox.notes {
+                    .None => ()
+                    .Some(all) => {
+                        if all.is_empty() {
+                            v.row("none", ui.Box { w: .Fill, h: .Fixed(48.0), align: .Center, pad: ui.Insets.xy(INSET, 0.0), style: bare }) { mut v =>
+                                v.on_click(.Nothing)
+                                v.text_box("words", "No notifications", .Fill, .Fixed(20.0), quiet)
+                            }
+                        } else {
+                            v.row("clear", ui.Box { w: .Fixed(104.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: clear }) { mut v =>
+                                v.on_click(.Clear)
+                                v.text("words", "Clear all", words)
+                            }
+                        }
+                        for i in 0..std.num.min(all.len(), MOST_NOTES) {
+                            let n = all[i].clone()
+                            // each card springs in a little after the one above it
+                            let each = ui.motion.Spring { duration: 0.26 + 0.06 * i.to_f32(), bounce: 0.36 }
+                            let come = v.spring("card-${n.id}", if inbox.dealt && !inbox.leaving { 1.0 } else { 0.0 }, ui.motion.Token { enter: each, exit: each })
+                            let card = v.style(ui.Style { scale: 0.7 + 0.3 * come, opacity: std.num.clamp(come, 0.0, 1.0), radius: ROUND, ..menu_plate(l, 1.0, if inbox.at > 0.0 { 0.5 } else { 1.0 }) })
+                            v.col("slot${n.id}", ui.Box { w: .Fill, h: .Hug, style: moved }) { mut v =>
+                                v.col("note", ui.Box { w: .Fill, h: .Hug, gap: 2.0, pad: ui.Insets.xy(INSET, INSET), style: card }) { mut v =>
+                                    v.on_click(.Open { id: n.id })
+                                    v.row("head", ui.Box { h: .Fixed(24.0), align: .Center }) { mut v =>
+                                        v.text_box("app", short(n.app, 30), .Fill, .Fixed(17.0), quiet)
+                                        v.row("drop", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center, style: shut }) { mut v =>
+                                            v.on_click(.Drop { id: n.id })
+                                            draw_icon(mut v, "glyph", "close", 12.0, l.text)
+                                        }
+                                    }
+                                    v.text_box("title", short(n.title, 40), .Fill, .Fixed(20.0), strong)
+                                    if !n.body.is_empty() { v.text_box("body", short(n.body, 48), .Fill, .Fixed(17.0), quiet) }
+                                }
+                            }
+                        }
+                        if all.len() > MOST_NOTES {
+                            v.row("rest", ui.Box { w: .Fixed(104.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: bare }) { mut v =>
+                                v.text("words", "${all.len() - MOST_NOTES} more", quiet)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

@@ -1,0 +1,292 @@
+/// What Hyprland says: monitors, workspaces, titles, and the events that announce changes.
+namespace bar
+
+@derive(Copy, Eq)
+pub struct Space { id: i64, n: i64, active: bool, windows: i64 }
+
+@derive(Eq)
+pub struct Monitor { id: i64, name: str, focused: bool, title: str, spaces: Vec<Space> }
+
+/// How much has to be read again.
+@derive(Copy, Eq)
+pub enum Event {
+    Refresh
+    Monitors
+    Title
+    Ignore
+}
+
+@derive(Copy, std.Json)
+struct RawPlace { id: i64 }
+@derive(std.Json)
+struct RawMonitor { id: i64, name: str, focused: bool = false, activeWorkspace: RawPlace }
+@derive(std.Json)
+struct RawSpace { id: i64, monitor: str = "", windows: i64 = 0 }
+@derive(std.Json)
+struct RawClient { workspace: RawPlace, class: str = "", focusHistoryID: i64 = -1 }
+@derive(std.Json)
+struct RawNamed { name: str = "" }
+@derive(std.Json)
+struct RawSettings { primary: str = "", monitors: Vec<RawNamed> = [] }
+
+/// How many workspaces are shown even if they are empty.
+const ALWAYS: i64 = 3
+
+/// The number Hyprland gives workspace `n` of a monitor, see hypr/spaces.lua.
+pub fn slot_id(slot: i64, n: i64) -> i64 {
+    if slot == 0 { return if n <= 5 { n } else { n + 5 } }
+    if slot == 1 { return if n <= 5 { n + 5 } else { n + 10 } }
+    slot * 10 + n
+}
+
+/// The other way round: the monitor and its workspace.
+pub fn slot_place(id: i64) -> (i64, i64) {
+    let n = (id - 1) % 10 + 1
+    if id > 20 { return ((id - 1) / 10, n) }
+    let late: i64 = if id > 10 { 5 } else { 0 }
+    if n <= 5 { (0, n + late) } else { (1, n - 5 + late) }
+}
+
+pub fn parse_event(line: str) -> Event {
+    let at = line.find(">>") catch { NotFound { .. } => return .Ignore }
+    let name = line[0..at]
+    let monitors: Vec<str> = ["monitoradded", "monitoraddedv2", "monitorremoved", "monitorremovedv2"]
+    let titles: Vec<str> = ["activewindow", "activewindowv2", "windowtitle", "windowtitlev2"]
+    let refresh: Vec<str> = [
+        "workspace", "workspacev2", "focusedmon", "focusedmonv2", "createworkspace", "createworkspacev2"
+        "destroyworkspace", "destroyworkspacev2", "moveworkspace", "moveworkspacev2"
+        "openwindow", "closewindow", "movewindow", "movewindowv2", "configreloaded"
+    ]
+    if monitors.contains(name) { return .Monitors }
+    if titles.contains(name) { return .Title }
+    if refresh.contains(name) { .Refresh } else { .Ignore }
+}
+
+/// How the settings order the monitors, also those that are not plugged in.
+@derive(Eq)
+pub struct Order { primary: str = "", known: Vec<str> = [] }
+
+/// Broken settings: no order.
+pub fn read_order(settings: str) -> Order {
+    let raw = std.json.decode<RawSettings>(settings) catch { std.json.Bad { .. } => return Order {} }
+    let known: Vec<str> = []
+    for m in raw.monitors { if !m.name.is_empty() { known.push(m.name.clone()) } }
+    Order { primary: raw.primary.clone(), known: known }
+}
+
+/// `monitors`, `workspaces` and `clients` are what Hyprland answers to `j/...`.
+pub fn read_monitors(monitors: str, workspaces: str, clients: str, order: Order) -> Vec<Monitor> fails { std.json.Bad } {
+    let raw = std.json.decode<Vec<RawMonitor>>(monitors)?
+    let spaces = std.json.decode<Vec<RawSpace>>(workspaces)?
+    // only for the titles
+    let windows = std.json.decode<Vec<RawClient>>(clients) catch { std.json.Bad { .. } => [] }
+    raw.sort_by() { a, b => a.id.cmp(b.id) }
+    // As M.monitors in hypr/spaces.lua: a monitor that is not plugged in keeps its numbers.
+    let known = order.known.clone()
+    for m in raw { known.push(m.name.clone()) }
+    let names: Vec<str> = []
+    if known.contains(order.primary) { names.push(order.primary.clone()) }
+    for name in known { if !names.contains(name) { names.push(name.clone()) } }
+
+    let out: Vec<Monitor> = []
+    let slot: i64 = 0
+    for name in names {
+        for m in raw {
+            if m.name != name { continue }
+            let here = m.activeWorkspace.id
+            let list: Vec<Space> = []
+            for s in spaces {
+                if s.id > 0 && s.id < 1000 && s.monitor == name {   // not the empty desktop
+                    list.push(Space { id: s.id, n: slot_place(s.id).1, active: s.id == here, windows: s.windows })
+                }
+            }
+            for n in 1..=ALWAYS {
+                let id = slot_id(slot, n)
+                let there = false
+                for s in spaces { if s.id == id { there = true } }
+                if !there { list.push(Space { id: id, n: n, active: id == here, windows: 0 }) }
+            }
+            list.sort_by() { a, b => a.id.cmp(b.id) }
+            // the app used last on the workspace in front, by the class of its window
+            let title = ""
+            let best = std.i64.MAX
+            for w in windows {
+                if w.workspace.id == here && w.focusHistoryID >= 0 && w.focusHistoryID < best {
+                    best = w.focusHistoryID
+                    title = w.class.clone()
+                }
+            }
+            out.push(Monitor { id: m.id, name: name.clone(), focused: m.focused, title: title, spaces: list })
+        }
+        slot += 1
+    }
+    out
+}
+
+/// Signs the fonts of the bar cannot draw: emoji, what joins them, and the private signs of icon fonts.
+fn drawable(c: u32) -> bool {
+    !(c >= 0x1f000 && c <= 0x1faff || c >= 0xe000 && c <= 0xf8ff || c >= 0xe0000
+        || c >= 0xfe00 && c <= 0xfe0f || c >= 0x200b && c <= 0x200f || c >= 0x2028 && c <= 0x202e || c >= 0x2060 && c <= 0x206f || c == 0x20e3 || c == 0xfeff)
+}
+
+/// One line with at most `most` characters, without signs that would be empty boxes.
+pub fn short(title: str, most: u64) -> str {
+    let clean = ""
+    let total: u64 = 0
+    let gap = false
+    for c in title.chars() {
+        if c <= 32 || c == 127 { gap = total > 0; continue }
+        if !drawable(c) { continue }
+        if gap { clean.push(" "); total += 1; gap = false }
+        std.text.push_char(mut clean, c)
+        total += 1
+    }
+    if total <= most { return clean }
+    let out = ""
+    let n: u64 = 1
+    for c in clean.chars() {
+        if n >= most { break }
+        std.text.push_char(mut out, c)
+        n += 1
+    }
+    out.push("…")
+    out
+}
+
+fn quoted(s: str) -> str {
+    let body = s.replace("\\", "\\\\").replace("\"", "\\\"")
+    "\"$body\""
+}
+
+/// What a click on a workspace asks for, one request after the other.
+pub fn focus_commands(monitor: str, id: i64) -> Vec<str> {
+    let name = quoted(monitor)
+    [
+        "dispatch hl.dsp.focus({ monitor = $name })"
+        "dispatch hl.dsp.focus({ workspace = $id, on_current_monitor = true })"
+    ]
+}
+
+/// The path of one of Hyprland's two sockets.
+pub fn socket_path(name: str) -> Option<str> needs { std.sys.Env } {
+    let .Some(run) = std.sys.Env.var("XDG_RUNTIME_DIR") else { return .None }
+    let .Some(which) = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") else { return .None }
+    .Some("$run/hypr/$which/$name")
+}
+
+/// Text out of bytes. Hyprland passes on titles as they are, so a broken byte must not cost the rest.
+pub fn lossy(bytes: [u8]) -> str {
+    let whole: Option<str> = try std.text.from_utf8_slice(bytes)
+    if whole is .Some(t) { return t }
+    let out = ""
+    let i: u64 = 0
+    let good: u64 = 0   // start of a stretch that is fine
+    while i < bytes.len() {
+        let b = bytes[i]
+        let size: u64 = if b < 0x80 { 1 } else if b >= 0xf0 { 4 } else if b >= 0xe0 { 3 } else if b >= 0xc0 { 2 } else { 0 }
+        let fine = size == 1
+        if size > 1 && i + size <= bytes.len() {
+            let one: Option<str> = try std.text.from_utf8_slice(bytes[i..i + size])
+            fine = one.is_some()
+        }
+        if fine { i += size; continue }
+        out.push(std.text.from_utf8_slice(bytes[good..i]) catch { Malformed { .. } => "" })
+        out.push("\u{fffd}")
+        i += 1
+        good = i
+    }
+    out.push(std.text.from_utf8_slice(bytes[good..bytes.len()]) catch { Malformed { .. } => "" })
+    out
+}
+
+/// How long Hyprland may take for an answer.
+const ANSWER: u64 = 1_000_000_000
+
+/// Asks Hyprland one thing and waits for the answer.
+pub fn request(command: str) -> str needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } fails { std.sys.IoError } {
+    let .Some(path) = socket_path(".socket.sock") else { return "" }
+    let fd = std.sys.Unix.connect(path)?
+    defer { std.sys.Net.close(move fd) catch { std.sys.IoError { .. } => () } }
+    std.sys.Net.send(fd, std.bytes.of_str(command).view_of())?
+    let into = std.bytes.Bytes.new()
+    std.sys.Net.set_nonblocking(fd, true)?
+    let began = std.sys.Clock.now()
+    loop {
+        let n = std.sys.Net.recv(fd, mut into) catch {
+            std.sys.IoError { kind, path } => {
+                if !(kind is .WouldBlock) || std.sys.Clock.now() - began > ANSWER { fail std.sys.IoError { kind: kind, path: path } }
+                std.sys.Clock.sleep(std.time.millis(1))
+                continue
+            }
+        }
+        if n == 0 { break }
+    }
+    lossy(into.view_of())
+}
+
+@derive(std.Json)
+struct RawLayer { r#namespace: str = "", pid: i64 = 0 }
+@derive(std.Json)
+struct RawLevels { levels: std.Map<str, Vec<RawLayer>> }
+
+/// The monitor that shows the layer window `name` of process `pid`, from the answer to `j/layers`.
+pub fn layer_monitor(layers: str, name: str, pid: i64) -> Option<str> {
+    let all = std.json.decode<std.Map<str, RawLevels>>(layers) catch { std.json.Bad { .. } => return .None }
+    for monitor in all.keys_view() {
+        let .Some(m) = all.get_view(monitor) else { continue }
+        for level in m.levels.keys_view() {
+            let .Some(list) = m.levels.get_view(level) else { continue }
+            for i in 0..list.len() { if list[i].r#namespace == name && list[i].pid == pid { return .Some(monitor.clone()) } }
+        }
+    }
+    .None
+}
+
+/// Whole lines out of what has arrived. The rest stays in `into`.
+pub fn take_lines(mut into: std.bytes.Bytes) -> Vec<str> {
+    let all = into.view_of()
+    let end = all.len()
+    while end > 0 && all[end - 1] != 10u8 { end -= 1 }
+    if end == 0 { return [] }
+    let text = lossy(all[0..end])
+    let rest = std.bytes.Bytes.new()
+    rest.push_bytes(all[end..all.len()])
+    into = rest
+    let out: Vec<str> = []
+    for l in text.lines() { out.push(l.clone()) }
+    out
+}
+
+/// An open window, for the launcher.
+@derive(Eq)
+pub struct Win { address: str, title: str, class: str, space: str }
+
+@derive(std.Json)
+struct RawWin { address: str, title: str = "", class: str = "", workspace: RawPlace, focusHistoryID: i64 = -1, mapped: bool = true, hidden: bool = false }
+
+/// The windows from `j/clients`, the one used last first. Our own ones and those without a title are left out.
+pub fn read_windows(clients: str) -> Vec<Win> {
+    let raw = std.json.decode<Vec<RawWin>>(clients) catch { std.json.Bad { .. } => return [] }
+    raw.sort_by() { a, b => a.focusHistoryID.cmp(b.focusHistoryID) }
+    let out: Vec<Win> = []
+    for w in raw {
+        if !w.mapped || w.hidden || w.class == "rice-shell" || short(w.title, 1).is_empty() { continue }
+        let id = w.workspace.id
+        out.push(Win { address: w.address.clone(), title: w.title.clone(), class: w.class.clone(), space: if id > 0 { "Workspace ${slot_place(id).1}" } else { "Hidden" } })
+    }
+    out
+}
+
+/// Brings a window to the front. Empty if that is no address.
+pub fn window_command(address: str) -> str {
+    if !address.starts_with("0x") || address.len() < 3 || address.len() > 18 { return "" }
+    for i in 2..address.len() { if !std.text.is_ascii_hexdigit(address.byte(i)) { return "" } }
+    "dispatch hl.dsp.focus({ window = \"address:$address\" })"
+}
+
+/// The frame of the window you work in: bright with a soft glow, the plain line while you rest.
+pub fn frame_light(on: bool) -> str {
+    let line = if on { "rgba(f5f5f5bb)" } else { "rgb(262627)" }
+    let glow = if on { "rgba(f5f5f533)" } else { "rgba(f5f5f500)" }
+    "eval hl.config({ general = { col = { active_border = \"$line\" } }, decoration = { glow = { color = \"$glow\" } } })"
+}

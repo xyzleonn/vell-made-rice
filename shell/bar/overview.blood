@@ -1,0 +1,235 @@
+/// Every workspace that has windows, as a small picture of the screen. The corner at the
+/// bottom left opens it.
+namespace bar
+
+@derive(Eq)
+pub struct Pane { name: str, shot: str, x: f32, y: f32, w: f32, h: f32 }   // 0 to 1 of its screen
+
+@derive(Eq)
+pub struct Tile { id: i64, n: i64, monitor: str, here: bool, wide: f32, high: f32, panes: Vec<Pane> }
+
+/// A screen as the pointer sees it.
+@derive(Eq)
+pub struct Screen { id: i64, name: str, x: f32, y: f32, w: f32, h: f32, focused: bool, active: i64 }
+
+@derive(std.Json)
+struct RawScreen { id: i64, name: str, x: f32 = 0.0, y: f32 = 0.0, width: f32 = 0.0, height: f32 = 0.0, scale: f32 = 1.0, transform: u64 = 0, focused: bool = false, activeWorkspace: RawPlace }
+@derive(std.Json)
+struct RawPane { class: str = "", title: str = "", stableId: str = "", at: Vec<f32> = [], size: Vec<f32> = [], workspace: RawPlace, mapped: bool = true, hidden: bool = false }
+@derive(std.Json)
+struct RawPointer { x: f32, y: f32 }
+
+pub fn read_screens(monitors: str) -> Vec<Screen> {
+    let raw = std.json.decode<Vec<RawScreen>>(monitors) catch { std.json.Bad { .. } => return [] }
+    let out: Vec<Screen> = []
+    for m in raw {
+        let scale = if m.scale > 0.0 { m.scale } else { 1.0 }
+        let turned = m.transform % 2 == 1
+        let w = (if turned { m.height } else { m.width }) / scale
+        let h = (if turned { m.width } else { m.height }) / scale
+        out.push(Screen { id: m.id, name: m.name.clone(), x: m.x, y: m.y, w: w, h: h, focused: m.focused, active: m.activeWorkspace.id })
+    }
+    out
+}
+
+/// The workspaces that have windows, and the one in front on each screen.
+pub fn read_tiles(screens: Vec<Screen>, clients: str) -> Vec<Tile> {
+    let raw = std.json.decode<Vec<RawPane>>(clients) catch { std.json.Bad { .. } => [] }
+    let ids: Vec<i64> = []
+    for c in raw {
+        if c.mapped && !c.hidden && c.workspace.id > 0 && c.workspace.id < 1000 && !ids.contains(c.workspace.id) { ids.push(c.workspace.id) }
+    }
+    for s in screens { if s.active > 0 && s.active < 1000 && !ids.contains(s.active) { ids.push(s.active) } }
+    ids.sort_by() { a, b => a.cmp(b) }
+    let out: Vec<Tile> = []
+    for id in ids {
+        for s in screens {
+            // the screen it is on: where it is in front, else where its windows lie
+            let mine = s.active == id
+            if !mine {
+                let elsewhere = for o in screens { if o.active == id { break true } } else { false }
+                if elsewhere { continue }
+                let lies = false
+                for c in raw {
+                    if c.workspace.id == id && c.at.len() == 2 && c.size.len() == 2 {
+                        let mx = c.at[0] + c.size[0] / 2.0
+                        let my = c.at[1] + c.size[1] / 2.0
+                        if mx >= s.x && mx < s.x + s.w && my >= s.y && my < s.y + s.h { lies = true }
+                    }
+                }
+                if !lies { continue }
+            }
+            let panes: Vec<Pane> = []
+            for c in raw {
+                if c.workspace.id != id || !c.mapped || c.hidden || c.at.len() != 2 || c.size.len() != 2 { continue }
+                let x = std.num.clamp((c.at[0] - s.x) / s.w, 0.0, 0.95)
+                let y = std.num.clamp((c.at[1] - s.y) / s.h, 0.0, 0.95)
+                let w = std.num.clamp(c.size[0] / s.w, 0.05, 1.0 - x)
+                let h = std.num.clamp(c.size[1] / s.h, 0.05, 1.0 - y)
+                panes.push(Pane { name: if c.class.is_empty() { c.title.clone() } else { c.class.clone() }, x: x, y: y, w: w, h: h, shot: c.stableId.clone() })
+            }
+            out.push(Tile { id: id, n: slot_place(id).1, monitor: s.name.clone(), here: s.active == id && s.focused, wide: s.w, high: s.h, panes: panes })
+            break
+        }
+    }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum Side { Left, Right }
+
+/// Is the pointer in a bottom corner of one of the screens, and in which?
+pub fn in_corner(screens: Vec<Screen>, pointer: str) -> Option<Side> {
+    let p = std.json.decode<RawPointer>(pointer) catch { std.json.Bad { .. } => return .None }
+    for s in screens {
+        if p.y < s.y + s.h - 3.0 || p.y >= s.y + s.h { continue }
+        if p.x >= s.x && p.x < s.x + 3.0 { return .Some(.Left) }
+        if p.x >= s.x + s.w - 3.0 && p.x < s.x + s.w { return .Some(.Right) }
+    }
+    .None
+}
+
+@derive(std.Json)
+struct RawFront { fullscreen: u64 = 0 }
+
+/// Does the window in front, from `j/activewindow`, cover the whole screen?
+pub fn fills_screen(window: str) -> bool {
+    let w = std.json.decode<RawFront>(window) catch { std.json.Bad { .. } => return false }
+    w.fullscreen >= 2
+}
+
+/// The corners: each is told once, when the pointer arrives there.
+pub struct Corner { screens: Vec<Screen> = [], inside: Option<Side> = .None, looked: u64 = 0, listed: u64 = 0 }
+
+pub fn Corner.arrived(mut c: Corner) -> Option<Side> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    if now - c.looked < 100_000_000 { return .None }
+    c.looked = now
+    if now - c.listed >= 3_000_000_000 {
+        c.listed = now
+        if ask("j/monitors") is .Some(text) { c.screens = read_screens(text) }
+    }
+    let .Some(pointer) = ask("j/cursorpos") else { return .None }
+    let inside = in_corner(c.screens, pointer)
+    let new = inside != c.inside
+    c.inside = inside
+    // not over a game or a film that fills the screen
+    if !new || ask("j/activewindow") is .Some(front) && fills_screen(front) { return .None }
+    inside
+}
+
+@derive(Copy, Eq)
+pub enum Over {
+    Begin
+    Close
+    Nothing
+    Go { id: i64 }
+}
+
+pub struct Overview {
+    tiles: Vec<Tile>
+    look: Look
+    pictures: Map<str, ui.ImageId> = Map.new()     // of the windows, as they arrive
+    closing: bool = false
+    begun: bool = false
+    leaving: bool = false              // fading out
+    go: Option<(str, i64)> = .None     // the screen and workspace that was chosen
+}
+
+impl ui.App<Over> for Overview {
+    fn draw(s: Overview, mut v: ui.View<Over>) { draw_overview(s, mut v) }
+    fn on(mut s: Overview, msg: Over, mut cmds: ui.Cmds<Over>) {
+        match msg {
+            .Begin => s.begun = true
+            .Close => s.leaving = true
+            .Nothing => ()
+            .Go { id } => {
+                for t in s.tiles { if t.id == id { s.go = .Some((t.monitor.clone(), id)) } }
+                s.leaving = true
+            }
+        }
+    }
+}
+
+const FADE_OUT: u64 = 190_000_000
+
+pub linear struct OverviewRun { open: Option<Sheet<Overview, Over>>, asked: u64, thumbs: Icons, left: u64, renewed: bool }
+
+/// `pictures` is this program's own command that prints the pixels of a window.
+pub fn OverviewRun.new(move pictures: Vec<str>) -> OverviewRun { OverviewRun { open: .None, asked: 0, thumbs: Icons.of_windows(pictures), left: 0, renewed: false } }
+
+pub fn OverviewRun.is_open(r: OverviewRun) -> bool { r.open is .Some(_) }
+
+fn tiles_now() -> Vec<Tile> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let .Some(monitors) = ask("j/monitors") else { return [] }
+    let .Some(clients) = ask("j/clients") else { return [] }
+    read_tiles(read_screens(monitors), clients)
+}
+
+pub fn OverviewRun.toggle(mut r: OverviewRun, look: Look) -> bool needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    if r.open is .Some(_) {
+        // asked again: fade away
+        if std.mem.take(mut r.open) is .Some(there) {
+            let s = there
+            s.app.leaving = true
+            s.scene.invalidate()
+            r.open = .Some(s)
+        }
+        return true
+    }
+    let app = Overview { tiles: tiles_now(), look: look }
+    let .Some(sheet) = open_sheet("rice-overview", move app) else { return false }
+    r.open = .Some(sheet)
+    r.asked = std.sys.Clock.now()
+    r.left = 0
+    r.renewed = false
+    true
+}
+
+pub fn OverviewRun.shut(mut r: OverviewRun) needs { ui.WindowHost, std.sys.Process } {
+    if std.mem.take(mut r.open) is .Some(s) {
+        let gone = s
+        gone.win.close()
+        r.thumbs.forget_window()      // the pixels stay, so that the next time starts with a picture
+    }
+}
+
+pub fn OverviewRun.round(mut r: OverviewRun, look: Look) needs { ui.WindowHost, std.sys.Host } {
+    let .Some(open) = std.mem.take(mut r.open) else { return }
+    let s = open
+    if s.app.look != look { s.app.look = look; s.scene.invalidate() }
+    let now = std.sys.Clock.now()
+    if now - r.asked >= 1_000_000_000 {
+        r.asked = now
+        let tiles = tiles_now()
+        if s.app.tiles != tiles { s.app.tiles = tiles; s.scene.invalidate() }
+    }
+    for t in s.app.tiles { for p in t.panes { r.thumbs.want(p.shot) } }
+    let fresh = r.thumbs.collect(mut s.win)
+    if !r.renewed {
+        // the last pictures are up: now the new ones
+        r.renewed = true
+        for t in s.app.tiles { for p in t.panes { r.thumbs.renew(p.shot) } }
+    }
+    if fresh {
+        for t in s.app.tiles { for p in t.panes { s.app.pictures.insert(p.shot.clone(), r.thumbs.get(p.shot)) } }
+        s.scene.invalidate()
+    }
+    let alive = s.round(10)
+    if s.app.leaving && r.left == 0 { r.left = now }
+    let closing = !alive || r.left > 0 && now - r.left >= FADE_OUT
+    // the workspace changes at once, behind the fading picture
+    let go = std.mem.take(mut s.app.go)
+    r.open = .Some(s)
+    if closing { r.shut() }
+    if go is .Some(chosen) {
+        let (monitor, id) = chosen
+        for c in focus_commands(monitor, id) { let _ = ask(c) }
+    }
+}
+
+pub fn OverviewRun.close(move r: OverviewRun) needs { ui.WindowHost, std.sys.Process } {
+    r.shut()
+    let OverviewRun { thumbs, .. } = move r
+    thumbs.close()
+}

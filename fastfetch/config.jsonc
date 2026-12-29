@@ -1,0 +1,95 @@
+{
+    "$schema": "https://github.com/fastfetch-cli/fastfetch/raw/master/doc/json_schema.json",
+    "logo": {
+        "type": "file",
+        "source": "~/.config/fastfetch/logo.txt",
+        "color": {
+            "1": "97"
+        },
+        "padding": {
+            "top": 2,
+            "left": 2,
+            "right": 5
+        }
+    },
+    "display": {
+        "separator": "  ",
+        "color": {
+            "keys": "90",
+            "output": "97"
+        }
+    },
+    "modules": [
+        "break",
+        {
+            "type": "title",
+            "format": "{#1;97}{user-name}{#}{#90}@{host-name}{#}"
+        },
+        {
+            "type": "custom",
+            "format": "{#90}────────────────────────────{#}"
+        },
+        {
+            "type": "os",
+            "key": "system ",
+            "format": "{name}"
+        },
+        {
+            "type": "kernel",
+            "key": "kernel ",
+            "format": "{release}"
+        },
+        {
+            "type": "uptime",
+            "key": "uptime "
+        },
+        {
+            "type": "packages",
+            "key": "pkgs   "
+        },
+        "break",
+        {
+            "type": "wm",
+            "key": "wm     "
+        },
+        {
+            "type": "shell",
+            "key": "shell  ",
+            "format": "{pretty-name}"
+        },
+        {
+            "type": "terminal",
+            "key": "term   ",
+            "format": "{pretty-name}"
+        },
+        "break",
+        {
+            "type": "cpu",
+            "key": "cpu    ",
+            "format": "{name}"
+        },
+        {
+            "type": "gpu",
+            "key": "gpu    ",
+            "format": "{name}"
+        },
+        {
+            "type": "memory",
+            "key": "memory ",
+            "format": "{used} / {total}"
+        },
+        {
+            "type": "disk",
+            "key": "disk   ",
+            "format": "{size-used} / {size-total}",
+            "folders": "/"
+        },
+        "break",
+        {
+            "type": "media",
+            "key": "playing",
+            "format": "{title} · {artist}"
+        },
+        "break"
+    ]
+}

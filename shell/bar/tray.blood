@@ -1,0 +1,563 @@
+/// The system tray: what programs tell about their icons and menus over D-Bus (StatusNotifierItem
+/// and com.canonical.dbusmenu). No sockets and no windows in here.
+namespace bar
+
+pub const ITEM_IFACE: str = "org.kde.StatusNotifierItem"
+pub const WATCHER: str = "org.kde.StatusNotifierWatcher"
+pub const WATCHER_PATH: str = "/StatusNotifierWatcher"
+pub const MENU_IFACE: str = "com.canonical.dbusmenu"
+
+// ---- reading any value ----
+
+/// Where the one complete type that begins at `at` ends.
+fn type_end(shape: str, at: u64) -> Option<u64> {
+    let i = at
+    while i < shape.len() && shape.byte(i) == 'a' { i += 1 }
+    if i >= shape.len() { return .None }
+    let c = shape.byte(i)
+    if c != '(' && c != '{' { return .Some(i + 1) }
+    let deep: u64 = 0
+    while i < shape.len() {
+        let b = shape.byte(i)
+        if b == '(' || b == '{' { deep += 1 }
+        if b == ')' || b == '}' { deep -= 1; if deep == 0 { return .Some(i + 1) } }
+        i += 1
+    }
+    .None
+}
+
+fn pad_of(c: u8) -> u64 {
+    match c {
+        'y' | 'g' | 'v' => 1
+        'n' | 'q' => 2
+        'x' | 't' | 'd' | '(' | '{' => 8
+        _ => 4
+    }
+}
+
+/// Passes over the values of these types. False if something does not fit.
+pub fn Reader.skip(mut r: Reader, shape: str, deep: u64) -> bool {
+    if deep > 16 { return false }
+    let i: u64 = 0
+    while i < shape.len() {
+        let .Some(end) = type_end(shape, i) else { return false }
+        let c = shape.byte(i)
+        match c {
+            'a' => {
+                let .Some(n) = r.u32() else { return false }
+                r.pad(pad_of(shape.byte(i + 1)))
+                if r.at + n.to_u64() > r.from.len() { return false }
+                r.at += n.to_u64()
+            }
+            '(' | '{' => { r.pad(8); if !r.skip(shape[i + 1..end - 1].clone(), deep + 1) { return false } }
+            'v' => { let .Some(s) = r.signature() else { return false }; if !r.skip(s, deep + 1) { return false } }
+            's' | 'o' => { if r.text() is .None { return false } }
+            'g' => { if r.signature() is .None { return false } }
+            'y' | 'n' | 'q' | 'b' | 'i' | 'u' | 'h' | 'x' | 't' | 'd' => {
+                let long: u64 = match c { 'y' => 1, 'n' | 'q' => 2, 'x' | 't' | 'd' => 8, _ => 4 }
+                r.pad(long)
+                if r.at + long > r.from.len() { return false }
+                r.at += long
+            }
+            _ => return false
+        }
+        i = end
+    }
+    true
+}
+
+/// The length of an array and where it ends; nothing if it would end outside.
+fn Reader.array(mut r: Reader, pad: u64) -> Option<u64> {
+    let n = r.u32()?
+    r.pad(pad)
+    let end = r.at + n.to_u64()
+    if end > r.from.len() { .None } else { .Some(end) }
+}
+
+// ---- icons ----
+
+@derive(Eq)
+pub struct TrayItem {
+    key: u64                    // ours, never used twice
+    bus: str                    // whom to talk to
+    owner: str                  // the connection it came from
+    path: str
+    title: str = ""
+    status: str = ""
+    icon: str = ""              // a name or a file
+    alarm_icon: str = ""        // instead, while it needs attention
+    theme: str = ""             // a folder with more icons
+    pixels: Vec<u8> = []        // a picture that came along, as `fit` makes it
+    alarm_pixels: Vec<u8> = []
+    menu: str = ""
+    only_menu: bool = false     // a click opens the menu too
+    known: bool = false         // it has said what it is
+    asking: bool = false        // a question to it is on the way
+    stale: bool = true          // it has to be asked again
+    redraw: bool = false        // the picture has to be made again
+    art: Vec<u8> = []           // the picture, `ICON_SIDE` wide and high; empty if there is none
+    stamp: u64 = 0              // another one for every picture
+}
+
+/// What the bar needs of an item. The picture itself is fetched by `key` when `stamp` is new.
+@derive(Eq)
+pub struct TraySign { key: u64, stamp: u64, name: str }
+
+fn made_of(text: str, others: str) -> bool {
+    for i in 0..text.len() {
+        let b = text.byte(i)
+        if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || others.contains(letter_of(b))) { return false }
+    }
+    true
+}
+
+fn letter_of(b: u8) -> str { if b < 128 { lossy([b]) } else { " " } }
+
+/// The bus hangs up on whoever writes to a path or name that cannot be one.
+pub fn sound_path(path: str) -> bool { path == "/" || (path.starts_with("/") && !path.ends_with("/") && !path.contains("//") && made_of(path, "_/")) }
+
+pub fn sound_name(name: str) -> bool { name.contains(".") && !name.contains("..") && !name.starts_with(".") && !name.ends_with(".") && made_of(if name.starts_with(":") { name[1..name.len()].clone() } else { name.clone() }, "_-.") }
+
+/// Which connection and path a program means when it registers `what`.
+pub fn item_place(what: str, sender: str) -> Option<(str, str)> {
+    if what.is_empty() || what.len() > 255 { return .None }
+    let bus = sender.clone()
+    let path = "/StatusNotifierItem"
+    if what.starts_with("/") { path = what.clone() } else {
+        let at = what.find("/") catch { NotFound { .. } => what.len() }
+        bus = what[0..at].clone()
+        if at < what.len() { path = what[at..what.len()].clone() }
+    }
+    if sound_name(bus) && sound_path(path) { .Some((bus, path)) } else { .None }
+}
+
+/// The picture closest to what the bar shows, from `a(iiay)`: the smallest large enough, or the largest.
+fn Reader.pictures(mut r: Reader) -> Option<Vec<u8>> {
+    let end = r.array(8)?
+    let best: (u64, u64, u64) = (0, 0, 0)      // width, height, where
+    while r.at < end {
+        r.pad(8)
+        let w = r.u32()?.to_u64()
+        let h = r.u32()?.to_u64()
+        let stop = r.array(1)?
+        let sound = w > 0 && h > 0 && w <= 1024 && h <= 1024 && stop - r.at == w * h * 4
+        let better = if best.0 == 0 { true } else if best.0 < TRAY_ENOUGH { w > best.0 } else { w >= TRAY_ENOUGH && w < best.0 }
+        if sound && better { best = (w, h, r.at) }
+        r.at = stop
+    }
+    if best.0 == 0 { return .Some([]) }
+    let (w, h, from) = best
+    let out: Vec<u8> = Vec.with_capacity(w * h * 4)
+    // alpha comes first there
+    for i in 0..w * h {
+        let p = from + i * 4
+        out.push(r.from[p + 1])
+        out.push(r.from[p + 2])
+        out.push(r.from[p + 3])
+        out.push(r.from[p])
+    }
+    let fitted = fit(out, w, h)
+    .Some(if blank(fitted) { [] } else { fitted })
+}
+
+const TRAY_ENOUGH: u64 = 36
+
+/// Takes in the answer to `Properties.GetAll`. False if it is broken; then the item stays as it was.
+pub fn TrayItem.take(mut t: TrayItem, l: Letter) -> bool {
+    if l.shape != "a{sv}" { return false }
+    let r = Reader { from: l.body.clone(), at: 0 }
+    let .Some(end) = r.array(8) else { return false }
+    let n = TrayItem { key: t.key, bus: t.bus.clone(), owner: t.owner.clone(), path: t.path.clone(), known: true, asking: t.asking, stale: t.stale, redraw: t.redraw, art: t.art.clone(), stamp: t.stamp }
+    let id = ""
+    let tip = ""
+    while r.at < end {
+        r.pad(8)
+        let .Some(name) = r.text() else { return false }
+        let .Some(shape) = r.signature() else { return false }
+        if shape == "s" || shape == "o" {
+            let .Some(value) = r.text() else { return false }
+            match name {
+                "Id" => id = value
+                "Title" => n.title = value
+                "Status" => n.status = value
+                "IconName" => n.icon = value
+                "AttentionIconName" => n.alarm_icon = value
+                "IconThemePath" => n.theme = value
+                "Menu" => n.menu = value
+                _ => ()
+            }
+        } else if shape == "b" {
+            let .Some(value) = r.u32() else { return false }
+            if name == "ItemIsMenu" { n.only_menu = value != 0u32 }
+        } else if shape == "a(iiay)" && (name == "IconPixmap" || name == "AttentionIconPixmap") {
+            let .Some(value) = r.pictures() else { return false }
+            if name == "IconPixmap" { n.pixels = value } else { n.alarm_pixels = value }
+        } else if shape == "(sa(iiay)ss)" && name == "ToolTip" {
+            r.pad(8)
+            if r.text() is .None || !r.skip("a(iiay)", 0) { return false }
+            let .Some(value) = r.text() else { return false }
+            tip = value
+            if r.text() is .None { return false }
+        } else if !r.skip(shape, 0) { return false }
+    }
+    if n.menu == "/" || n.menu == "/NO_DBUSMENU" || !sound_path(n.menu) { n.menu = "" }
+    if n.title.is_empty() { n.title = if tip.is_empty() { id } else { tip } }
+    n.title = short(n.title, 40)
+    if n.shown_icon() != t.shown_icon() || n.theme != t.theme || n.shown_pixels() != t.shown_pixels() || !t.known { n.redraw = true }
+    t = n
+    true
+}
+
+fn TrayItem.alarmed(t: TrayItem) -> bool { t.status == "NeedsAttention" && (!t.alarm_icon.is_empty() || !t.alarm_pixels.is_empty()) }
+
+/// The icon by name, as it is to be shown now. Empty where a picture came along instead.
+pub fn TrayItem.shown_icon(t: TrayItem) -> str { if t.alarmed() { t.alarm_icon.clone() } else { t.icon.clone() } }
+
+pub fn TrayItem.shown_pixels(t: TrayItem) -> Vec<u8> { if t.alarmed() { t.alarm_pixels.clone() } else { t.pixels.clone() } }
+
+/// The items to show. A passive one has nothing to say.
+pub fn tray_signs(items: Vec<TrayItem>) -> Vec<TraySign> {
+    let out: Vec<TraySign> = []
+    for t in items { if t.known && t.status != "Passive" { out.push(TraySign { key: t.key, stamp: t.stamp, name: t.title.clone() }) } }
+    out
+}
+
+/// A program's icon as one of the bar: gray and light like the others, without its empty edge, `px`
+/// wide and high. `pixels` are `ICON_SIDE` wide and high.
+pub fn sign_pixels(pixels: Vec<u8>, px: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(px * px * 4, 0u8)
+    if pixels.len() != ICON_BYTES || px == 0 { return out }
+    let gray: Vec<u64> = Vec.with_capacity(ICON_SIDE * ICON_SIDE)
+    let left: u64 = ICON_SIDE
+    let top: u64 = ICON_SIDE
+    let right: u64 = 0
+    let bottom: u64 = 0
+    let sum: u64 = 0
+    let weight: u64 = 0
+    for i in 0..ICON_SIDE * ICON_SIDE {
+        let a = pixels[i * 4 + 3].to_u64()
+        let g = (pixels[i * 4].to_u64() * 54 + pixels[i * 4 + 1].to_u64() * 183 + pixels[i * 4 + 2].to_u64() * 19) / 256
+        gray.push(g)
+        sum += g * a
+        weight += a
+        if a > 12 {
+            left = std.num.min(left, i % ICON_SIDE)
+            right = std.num.max(right, i % ICON_SIDE + 1)
+            top = std.num.min(top, i / ICON_SIDE)
+            bottom = std.num.max(bottom, i / ICON_SIDE + 1)
+        }
+    }
+    if weight == 0 || right <= left || bottom <= top { return out }
+    // a dark icon is made for a light bar
+    let mean = sum / weight
+    let turned = mean < 100
+    let bright = std.num.max(if turned { 255 - mean } else { mean }, 1)
+    let side = std.num.max(right - left, bottom - top)
+    // the middle of the drawing in the middle, on a grid of half pixels
+    let x2 = (left + right).to_i64() - side.to_i64()
+    let y2 = (top + bottom).to_i64() - side.to_i64()
+    for y in 0..px {
+        for x in 0..px {
+            let a_sum: u64 = 0
+            let g_sum: u64 = 0
+            // four by four samples a point
+            for s in 0..16u64 {
+                let sx = (x2 + ((x * 4 + s % 4) * side * 2 / (px * 4)).to_i64()) / 2
+                let sy = (y2 + ((y * 4 + s / 4) * side * 2 / (px * 4)).to_i64()) / 2
+                if sx < 0 || sy < 0 || sx >= ICON_SIDE.to_i64() || sy >= ICON_SIDE.to_i64() { continue }
+                let i = sy.to_u64() * ICON_SIDE + sx.to_u64()
+                let a = pixels[i * 4 + 3].to_u64()
+                a_sum += a
+                g_sum += (if turned { 255 - gray[i] } else { gray[i] }) * a
+            }
+            if a_sum == 0 { continue }
+            let g = std.num.min(g_sum / a_sum * std.num.clamp(215 * 16 / bright, 16, 36) / 16, 245).to_u8()
+            let to = (y * px + x) * 4
+            out[to] = g
+            out[to + 1] = g
+            out[to + 2] = g
+            out[to + 3] = (a_sum / 16).to_u8()
+        }
+    }
+    out
+}
+
+// ---- menus ----
+
+@derive(Eq)
+pub struct MenuRow { id: u32, parent: u32, label: str = "", line: bool = false, live: bool = true, seen: bool = true, sub: bool = false, picks: bool = false, on: bool = false }
+
+/// `_File` underlines a letter, `__` is one stroke.
+pub fn menu_label(text: str) -> str {
+    let out = ""
+    let after = false
+    for c in text.chars() {
+        if c == '_' && !after { after = true; continue }
+        after = false
+        std.text.push_char(mut out, c)
+    }
+    short(out.trim().clone(), 48)
+}
+
+const MENU_ROWS: u64 = 400
+
+fn Reader.menu_node(mut r: Reader, parent: u32, deep: u64, mut out: Vec<MenuRow>) -> bool {
+    if deep > 10 || out.len() > MENU_ROWS { return false }
+    r.pad(8)
+    let .Some(id) = r.u32() else { return false }
+    let row = MenuRow { id: id, parent: parent }
+    let .Some(end) = r.array(8) else { return false }
+    while r.at < end {
+        r.pad(8)
+        let .Some(name) = r.text() else { return false }
+        let .Some(shape) = r.signature() else { return false }
+        if shape == "s" {
+            let .Some(value) = r.text() else { return false }
+            match name {
+                "label" => row.label = menu_label(value)
+                "type" => row.line = value == "separator"
+                "children-display" => row.sub = value == "submenu"
+                "toggle-type" => row.picks = !value.is_empty()
+                _ => ()
+            }
+        } else if shape == "b" || shape == "i" {
+            let .Some(value) = r.u32() else { return false }
+            match name {
+                "enabled" => row.live = value != 0u32
+                "visible" => row.seen = value != 0u32
+                "toggle-state" => row.on = value == 1u32
+                _ => ()
+            }
+        } else if !r.skip(shape, 0) { return false }
+    }
+    // the root is no row
+    if deep > 0 { out.push(row) }
+    let .Some(stop) = r.array(1) else { return false }
+    while r.at < stop {
+        let .Some(shape) = r.signature() else { return false }
+        if shape == "(ia{sv}av)" { if !r.menu_node(id, deep + 1, mut out) { return false } } else if !r.skip(shape, 0) { return false }
+    }
+    true
+}
+
+/// The answer to `GetLayout`: all rows, each with the one it belongs to.
+pub fn read_menu(l: Letter) -> Option<Vec<MenuRow>> {
+    if l.shape != "u(ia{sv}av)" { return .None }
+    let r = Reader { from: l.body.clone(), at: 0 }
+    let _ = r.u32()?
+    let out: Vec<MenuRow> = []
+    if r.menu_node(0u32, 0, mut out) { .Some(out) } else { .None }
+}
+
+/// The rows under `parent` that are seen, without lines at the ends or two in a row.
+pub fn rows_under(all: Vec<MenuRow>, parent: u32) -> Vec<MenuRow> {
+    let out: Vec<MenuRow> = []
+    for m in all {
+        if m.parent != parent || !m.seen { continue }
+        if m.line && (out.is_empty() || out[out.len() - 1].line) { continue }
+        if !m.line && m.label.is_empty() { continue }
+        out.push(m.clone())
+    }
+    if !out.is_empty() && out[out.len() - 1].line { let _ = try out.pop() }
+    out
+}
+
+@derive(Copy, Eq)
+pub enum MenuTap { Begin, Close, Nothing, Back, Row { id: u32 }, Up, Down, Enter }
+
+pub struct TrayMenu {
+    look: Look
+    at: f32
+    item: u64
+    rows: Vec<MenuRow>
+    way: Vec<u32> = []              // the submenus that are open, the last one is shown
+    here: Option<u32> = .None       // the row the keys are on
+    begun: bool = false
+    closing: bool = false
+    clicked: Option<u32> = .None
+    opened: Option<u32> = .None     // a submenu the program may want to fill now
+}
+
+pub fn TrayMenu.level(m: TrayMenu) -> u32 { if m.way.is_empty() { 0u32 } else { m.way[m.way.len() - 1] } }
+
+pub fn TrayMenu.shown(m: TrayMenu) -> Vec<MenuRow> { rows_under(m.rows, m.level()) }
+
+fn TrayMenu.step(mut m: TrayMenu, down: bool) {
+    let live: Vec<u32> = []
+    for r in m.shown() { if !r.line && r.live { live.push(r.id) } }
+    if live.is_empty() { return }
+    let at: Option<u64> = .None
+    for i in 0..live.len() { if m.here == .Some(live[i]) { at = .Some(i) } }
+    let next = match at {
+        .None => if down { 0 } else { live.len() - 1 }
+        .Some(i) => if down { (i + 1) % live.len() } else { (i + live.len() - 1) % live.len() }
+    }
+    m.here = .Some(live[next])
+}
+
+pub fn TrayMenu.press(mut m: TrayMenu, tap: MenuTap) {
+    match tap {
+        .Begin => m.begun = true
+        .Close => m.closing = true
+        .Nothing => ()
+        .Back => { if !m.way.is_empty() { m.here = .Some(m.level()); let _ = try m.way.pop() } }
+        .Up => m.step(false)
+        .Down => m.step(true)
+        .Enter => { if m.here is .Some(id) { m.press(MenuTap.Row { id: id }) } }
+        .Row { id } => {
+            for r in m.shown() {
+                if r.id != id || r.line || !r.live { continue }
+                if r.sub { m.way.push(id); m.here = .None; m.opened = .Some(id) } else { m.clicked = .Some(id); m.closing = true }
+                return
+            }
+        }
+    }
+}
+
+/// The program has changed its menu. A submenu that is gone is left.
+pub fn TrayMenu.renew(mut m: TrayMenu, rows: Vec<MenuRow>) {
+    m.rows = rows.clone()
+    let kept: Vec<u32> = []
+    for id in m.way { if (for r in m.rows { if r.id == id && r.sub { break true } } else { false }) { kept.push(id) } else { break } }
+    m.way = kept
+}
+
+// ---- letters ----
+
+fn call_letter(serial: u32, to: str, path: str, interface: str, member: str, shape: str, body: Wire) -> Letter {
+    Letter { kind: DBUS_CALL, serial: serial, path: path.clone(), interface: interface.clone(), member: member.clone(), to: to.clone(), shape: shape.clone(), body: body.out.view_of().to_vec() }
+}
+
+/// Asks the bus for the tray's name; behind another tray, until that one ends.
+pub fn name_letter(serial: u32) -> Letter {
+    let w = Wire.new()
+    w.text(WATCHER)
+    w.u32(0u32)
+    call_letter(serial, "org.freedesktop.DBus", "/org/freedesktop/DBus", "org.freedesktop.DBus", "RequestName", "su", w)
+}
+
+pub fn about_item_letter(serial: u32, t: TrayItem) -> Letter {
+    let w = Wire.new()
+    w.text(ITEM_IFACE)
+    call_letter(serial, t.bus, t.path, "org.freedesktop.DBus.Properties", "GetAll", "s", w)
+}
+
+/// `Activate`, `SecondaryActivate` or `ContextMenu`.
+pub fn press_letter(serial: u32, t: TrayItem, member: str, x: i32, y: i32) -> Letter {
+    let w = Wire.new()
+    w.u32(bits_of(x))
+    w.u32(bits_of(y))
+    call_letter(serial, t.bus, t.path, ITEM_IFACE, member, "ii", w)
+}
+
+pub fn scroll_letter(serial: u32, t: TrayItem, by: i32) -> Letter {
+    let w = Wire.new()
+    w.u32(bits_of(by))
+    w.text("vertical")
+    call_letter(serial, t.bus, t.path, ITEM_IFACE, "Scroll", "is", w)
+}
+
+fn bits_of(n: i32) -> u32 { if n >= 0 { n.to_u32() } else { (4294967296 + n.to_i64()).to_u32() } }
+
+pub fn about_to_show_letter(serial: u32, t: TrayItem, id: u32) -> Letter {
+    let w = Wire.new()
+    w.u32(id)
+    call_letter(serial, t.bus, t.menu, MENU_IFACE, "AboutToShow", "i", w)
+}
+
+/// The whole menu with everything about it.
+pub fn layout_letter(serial: u32, t: TrayItem) -> Letter {
+    let w = Wire.new()
+    w.u32(0u32)
+    w.u32(bits_of(-1))
+    w.u32(0u32)
+    call_letter(serial, t.bus, t.menu, MENU_IFACE, "GetLayout", "iias", w)
+}
+
+pub fn chosen_letter(serial: u32, t: TrayItem, id: u32) -> Letter {
+    let w = Wire.new()
+    w.u32(id)
+    w.text("clicked")
+    w.signature("i")
+    w.u32(0u32)
+    w.u32(0u32)
+    call_letter(serial, t.bus, t.menu, MENU_IFACE, "Event", "isvu", w)
+}
+
+pub fn signal_letter(serial: u32, member: str, what: str) -> Letter {
+    let w = Wire.new()
+    if !what.is_empty() { w.text(what) }
+    Letter { kind: DBUS_SIGNAL, serial: serial, path: WATCHER_PATH, interface: WATCHER, member: member.clone(), shape: if what.is_empty() { "" } else { "s" }, body: w.out.into_vec() }
+}
+
+fn text_reply(l: Letter, serial: u32, text: str) -> Letter {
+    let w = Wire.new()
+    w.text(text)
+    let out = reply_letter(serial, l.sender.clone(), l.serial)
+    out.shape = "s"
+    out.body = w.out.into_vec()
+    out
+}
+
+/// The value of one of the tray's own properties, as a variant.
+fn put_property(mut w: Wire, name: str, items: Vec<TrayItem>) -> bool {
+    match name {
+        "RegisteredStatusNotifierItems" => {
+            w.signature("as")
+            let list = Wire.new()
+            for t in items { list.text("${t.bus}${t.path}") }
+            w.u32(list.out.len().to_u32())
+            w.out.push_bytes(list.out.view_of())     // begins at a multiple of 4, as its texts want it
+        }
+        "IsStatusNotifierHostRegistered" => { w.signature("b"); w.u32(1u32) }
+        "ProtocolVersion" => { w.signature("i"); w.u32(0u32) }
+        _ => return false
+    }
+    true
+}
+
+const WATCHER_ABOUT: str = "<!DOCTYPE node PUBLIC \"-//freedesktop//DTD D-BUS Object Introspection 1.0//EN\" \"http://www.freedesktop.org/standards/dbus/1.0/introspect.dtd\"><node><interface name=\"org.kde.StatusNotifierWatcher\"><method name=\"RegisterStatusNotifierItem\"><arg type=\"s\" direction=\"in\"/></method><method name=\"RegisterStatusNotifierHost\"><arg type=\"s\" direction=\"in\"/></method><property name=\"RegisteredStatusNotifierItems\" type=\"as\" access=\"read\"/><property name=\"IsStatusNotifierHostRegistered\" type=\"b\" access=\"read\"/><property name=\"ProtocolVersion\" type=\"i\" access=\"read\"/><signal name=\"StatusNotifierItemRegistered\"><arg type=\"s\"/></signal><signal name=\"StatusNotifierItemUnregistered\"><arg type=\"s\"/></signal><signal name=\"StatusNotifierHostRegistered\"/></interface></node>"
+
+/// The answer to a question about the tray itself. Registering is not among them.
+pub fn watcher_answer(l: Letter, serial: u32, items: Vec<TrayItem>) -> Letter {
+    if l.member == "Ping" || l.member == "RegisterStatusNotifierHost" { return reply_letter(serial, l.sender.clone(), l.serial) }
+    if l.member == "Introspect" { return text_reply(l, serial, if l.path == WATCHER_PATH { WATCHER_ABOUT } else { "<node><node name=\"StatusNotifierWatcher\"/></node>" }) }
+    let r = Reader { from: l.body.clone(), at: 0 }
+    let w = Wire.new()
+    if l.path == WATCHER_PATH && l.member == "Get" && l.shape == "ss" {
+        let _ = r.text()
+        if put_property(mut w, r.text() ?? "", items) {
+            let out = reply_letter(serial, l.sender.clone(), l.serial)
+            out.shape = "v"
+            out.body = w.out.into_vec()
+            return out
+        }
+    }
+    if l.path == WATCHER_PATH && l.member == "GetAll" && l.shape == "s" {
+        // the length is only known afterwards; the entries begin at a multiple of 8
+        let all = Wire.new()
+        for name in ["RegisteredStatusNotifierItems", "IsStatusNotifierHostRegistered", "ProtocolVersion"] {
+            all.pad(8)
+            all.text(name)
+            let _ = put_property(mut all, name, items)
+        }
+        w.u32(all.out.len().to_u32())
+        w.pad(8)
+        w.out.push_bytes(all.out.view_of())
+        let out = reply_letter(serial, l.sender.clone(), l.serial)
+        out.shape = "a{sv}"
+        out.body = w.out.into_vec()
+        return out
+    }
+    error_letter(serial, l.sender.clone(), l.serial, "org.freedesktop.DBus.Error.UnknownMethod", "Not known here")
+}
+
+/// The socket in `DBUS_SESSION_BUS_ADDRESS`.
+pub fn bus_socket(address: str) -> Option<str> {
+    for one in address.split(";") {
+        if !one.starts_with("unix:") { continue }
+        let rest = one[5..one.len()].clone()
+        for part in rest.split(",") { if part.starts_with("path=/") { return .Some(part[5..part.len()].clone()) } }
+    }
+    .None
+}

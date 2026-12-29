@@ -1,0 +1,34 @@
+namespace bar
+
+test "the calendar knows weekdays and month lengths" {
+    assert weekday(2026, 12, 28) == 0   // a Monday
+    assert weekday(2026, 11, 1) == 6    // a Sunday
+    assert days_in(2028, 2) == 29 && days_in(2100, 2) == 28 && days_in(2026, 12) == 31
+    assert week_of(Date { year: 2026, month: 12, day: 28 }) == 53
+    assert week_of(Date { year: 2027, month: 1, day: 1 }) == 53
+    assert week_of(Date { year: 2027, month: 1, day: 4 }) == 1
+}
+
+test "a month fills six weeks, with the days around it" {
+    // December 2026 starts on a Tuesday
+    assert cell(2026, 12, 0) == Date { year: 2026, month: 11, day: 30 }
+    assert cell(2026, 12, 1) == Date { year: 2026, month: 12, day: 1 }
+    assert cell(2026, 12, 32) == Date { year: 2027, month: 1, day: 1 }
+}
+
+test "clicking and stepping through the calendar" {
+    let c = Calendar.new(Date { year: 2026, month: 12, day: 28 })
+    c.press(.Turn { forward: true })
+    assert c.year == 2027 && c.month == 1
+    c.press(.Turn { forward: false })
+    c.press(.Turn { forward: false })
+    assert c.year == 2026 && c.month == 11
+    c.press(.Pick { date: Date { year: 2026, month: 10, day: 31 } })
+    assert c.month == 10 && c.picked.day == 31
+    c.press(.Move { days: 1 })
+    assert c.picked == Date { year: 2026, month: 11, day: 1 } && c.month == 11
+    c.press(.Now)
+    assert c.picked == c.today && c.month == 12
+    c.press(.Close)
+    assert c.closing
+}

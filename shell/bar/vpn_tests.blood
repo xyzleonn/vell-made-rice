@@ -1,0 +1,39 @@
+namespace bar
+
+test "the newest line of the watch counts" {
+    let (state, kill) = read_tunnel("{\"state\":\"checking\"}\n{\"state\":\"secured\",\"killSwitch\":true}\n", "", false)
+    assert state == "secured"
+    assert kill
+    let (same, still) = read_tunnel("", "secured", true)
+    assert same == "secured"
+    assert still
+}
+
+test "the kill switch only turns on while secured, and always off" {
+    assert tunnel_command(.Block, "disconnected", false).is_empty()
+    assert tunnel_command(.Block, "secured", false)[1] == "on"
+    assert tunnel_command(.Block, "disconnected", true)[1] == "off"
+    assert tunnel_command(.Leaks, "disconnected", false).is_empty()
+}
+
+test "a profile is only chosen while the tunnel is down" {
+    assert profile_choice("missing") == "new"
+    assert profile_choice("disconnected") == "replace"
+    for state in ["", "connecting", "checking", "secured", "unreachable", "disconnecting", "error"] { assert profile_choice(state).is_empty() }
+}
+
+test "the traffic as rates, for one interface" {
+    let t = Tunnel { look: Look.night() }
+    t.take_traffic("wg0\n1000\n500\n", 1_000_000_000)
+    assert t.down.is_empty()
+    t.take_traffic("wg0\n3000\n1500\n", 2_000_000_000)
+    assert t.down.len() == 1 && t.down[0] == 2000 && t.up[0] == 1000
+    t.take_traffic("eth0\n9000\n9000\n", 3_000_000_000)      // another one: from the start
+    assert t.down.is_empty()
+    assert amount(3000) == "3 KB" && amount(1200000) == "1.2 MB" && amount(4500000000) == "4.5 GB"
+}
+
+test "the interface the traffic goes through without a tunnel" {
+    assert default_route("Iface\tDestination\nenp6s0\t00000000\t0101A8C0\nlo\t0000007F\n") == "enp6s0"
+    assert default_route("") == ""
+}

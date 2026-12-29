@@ -1,0 +1,22 @@
+namespace bar
+
+test "an option knows its value, and the next one where it has none" {
+    let all = options()
+    let gaps = for o in all { if o.key == "gaps" { break o.clone() } } else { all[0].clone() }
+    assert chosen_value(gaps, "5") == .Some(2) && chosen_value(gaps, "") == .Some(2)
+    assert chosen_value(gaps, "7") is .None && near(gaps, "7") == 3 && near(gaps, "99") == 6
+    assert key_of("{\"gaps\": 8, \"layout\": \"de\"}", "layout") == "\"de\"" && key_of("{}", "gaps") == ""
+}
+
+test "the app that is set is one of the choices" {
+    let o = app_option("browser", "Browser", ["/usr/bin/firefox"], "\"/usr/lib/firefox/firefox\"")
+    assert o.values == ["\"/usr/lib/firefox/firefox\""] && o.labels == ["firefox"]
+    assert app_option("files", "Files", ["/usr/bin/thunar"], "\"yazi\"").labels == ["thunar", "yazi"]
+}
+
+test "windows have no shadow unless asked for" {
+    let all = options()
+    let shadow = for o in all { if o.key == "windowShadow" { break o.clone() } } else { all[0].clone() }
+    assert shadow.key == "windowShadow" && chosen_value(shadow, "") == .Some(0)
+    assert chosen_value(shadow, "\"soft\"") == .Some(1)
+}

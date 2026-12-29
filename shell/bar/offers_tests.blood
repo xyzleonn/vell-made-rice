@@ -1,0 +1,46 @@
+namespace bar
+
+fn first_of(all: Vec<Offer>, q: str) -> str {
+    let (found, _) = fit_offers(all, q)
+    if found.is_empty() { "" } else { found[0].title.clone() }
+}
+
+test "every option of the settings can be found in German too" {
+    let missing: Vec<str> = []
+    for o in options() { if option_words(o.key).is_empty() { missing.push(o.key.clone()) } }
+    assert missing == []
+}
+
+test "words lead to the right offer" {
+    let acts = actions()
+    for (q, title) in [("sperren", "Lock"), ("lock", "Lock"), ("neustart", "Restart"), ("reboot", "Restart"), ("herunter", "Power off"), ("nachtlicht", "Night light"), ("wach", "Keep awake"), ("nicht stören", "Do not disturb"), ("vpn", "VPN"), ("aufnahme", "Record the screen"), ("zwischen", "Clipboard history"), ("shell neu", "Restart the shell"), ("kopf", "Switch sound output")] {
+        assert first_of(acts, q) == title
+    }
+    let sets = setting_offers()
+    for (q, title) in [("schatten", "Shadow"), ("round", "Round corners"), ("ecken", "Round corners"), ("auflösung", "Resolution"), ("tastatur", "Keyboard & mouse"), ("spielmodus", "Game mode"), ("hintergrund", "Wallpaper")] {
+        assert first_of(sets, q) == title
+    }
+    let (found, _) = fit_offers(sets, "shadow")
+    assert found[0].hint == "Appearance · Windows" && found[0].act == Act.Order { ask: Ask.Settings { page: .Look } }
+}
+
+test "offers stay out of the way" {
+    let acts = actions()
+    let (one, rate_one) = fit_offers(acts, "s")
+    assert one.is_empty() && rate_one == NO_FIT
+    let (two, _) = fit_offers(acts, "ar")            // inside "restart"
+    assert two.is_empty()
+    let (many, _) = fit_offers(setting_offers(), "ma")
+    assert many.len() <= 4
+    // only the start of a name beats an app
+    let (_, inner) = fit_offers(setting_offers(), "browser")
+    assert inner == NO_FIT - 1
+}
+
+test "what is to be ended" {
+    assert end_words("quit fire") == .Some((false, "fire"))
+    assert end_words("schließe  foto app") == .Some((false, "foto app"))
+    assert end_words("beende x") == .Some((false, "x"))
+    assert end_words("kill x") == .Some((true, "x")) && end_words("force quit x") == .Some((true, "x"))
+    for q in ["quit", "quit ", "killer", "fire quit", ""] { assert end_words(q) is .None }
+}

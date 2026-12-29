@@ -1,0 +1,27 @@
+#!/usr/bin/env bash
+# Locks the screen with hyprlock. hypridle calls it, "loginctl lock-session" locks by hand.
+set -uo pipefail
+exec 9> "${XDG_RUNTIME_DIR:?}/rice-lock"
+flock -n 9 || exit 0 # already locked
+
+# Clock and password only on the main monitor, the picture on all of them. If that monitor is not there, all show everything.
+config=()
+main=$(jq -r '.primary // ""' "$HOME/.config/rice/settings.json" 2>/dev/null)
+if [[ $main =~ ^[A-Za-z0-9-]+$ ]] && hyprctl -j monitors | jq -e --arg m "$main" 'any(.[]; .name == $m)' >/dev/null 2>&1 &&
+    sed "/^background {/,/^}/!s/^    monitor =.*/    monitor = $main/" "$HOME/.config/hypr/hyprlock.conf" > "$XDG_RUNTIME_DIR/rice-hyprlock.conf"; then
+    config=(-c "$XDG_RUNTIME_DIR/rice-hyprlock.conf")
+fi
+
+# When hyprlock crashes, the screen stays locked and has no field for the password: a new one takes over.
+tries=5
+while :; do
+    since=${EPOCHREALTIME/[.,]/}
+    hyprlock "${config[@]}" && exit 0
+    code=$?
+    ran=$((${EPOCHREALTIME/[.,]/} - since))
+    # not locked any more after a while: the password was right, and it only failed to end well
+    ((ran < 1000000)) || [[ $(hyprctl -j locked) =~ :\ *true ]] || exit "$code"
+    ((ran < 10000000)) || tries=5
+    ((--tries > 0)) || exit "$code"
+    sleep 0.5
+done

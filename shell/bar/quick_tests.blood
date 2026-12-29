@@ -1,0 +1,376 @@
+namespace bar
+
+fn panel() -> Quick {
+    let q = Quick.new(Look.night())
+    q.begun = true    // as the window leaves it after its first picture
+    q.take_speakers([Speaker { name: "a", title: "A", percent: 45, muted: false, chosen: true }, Speaker { name: "b", title: "B", percent: 10, muted: false, chosen: false }])
+    q.take_net(.Some(true), [
+        Network { name: "Home", strength: 90, lock: .Password, active: true, saved: true }
+        Network { name: "Work", strength: 80, lock: .Password, active: false, saved: true }
+        Network { name: "New", strength: 70, lock: .Password, active: false, saved: false }
+        Network { name: "Cafe", strength: 60, lock: .Open, active: false, saved: false }
+        Network { name: "School", strength: 50, lock: .Login, active: false, saved: false }
+    ])
+    q.take_bluetooth(.Some(true), [Gadget { address: "A1", name: "Buds", connected: true }, Gadget { address: "B2", name: "Mouse", connected: false }])
+    q
+}
+
+fn deeds(mut q: Quick) -> Vec<Deed> { std.mem.take(mut q.todo) }
+
+fn change(c: Change) -> Vec<Deed> { [Deed.Change { change: c.clone() }] }
+
+fn row(mut q: Quick, list: Target, at: u64) {
+    q.press(.Hit { target: list })
+    q.press(.Hit { target: .Row { at: at } })
+}
+
+test "volume by slider and arrows" {
+    let q = panel()
+    q.press(.Level { to: 0.5 })
+    assert deeds(mut q) == change(.Volume { percent: 50 })
+    q.press(.Level { to: 0.504 })
+    assert deeds(mut q).is_empty()
+    q.press(.Level { to: -3.0 })
+    assert deeds(mut q) == change(.Volume { percent: 0 })
+    q.press(.Level { to: 7.0 })
+    assert deeds(mut q) == change(.Volume { percent: 100 })
+    q.press(.Right)
+    assert deeds(mut q).is_empty()
+    q.press(.Left)
+    assert deeds(mut q) == change(.Volume { percent: 95 })
+    q.press(.Hit { target: .Volume })
+    assert deeds(mut q) == change(.Mute) && q.speakers[0].muted
+}
+
+test "keys walk the panel and open lists" {
+    let q = panel()
+    // as they stand in the panel, from top to bottom
+    assert q.targets() == [Target.Wifi, Target.WifiList, Target.Bluetooth, Target.BluetoothList, Target.Night, Target.Quiet, Target.Awake, Target.Outputs, Target.Volume, Target.Update, Target.Settings,
+        Target.Session { what: .Lock }, Target.Session { what: .Sleep }, Target.Session { what: .Restart }, Target.Session { what: .PowerOff }]
+    q.press(.Up)
+    assert q.targets()[q.chosen] == .Session { what: .PowerOff }
+    for _ in 0..8 { q.press(.Down) }
+    q.press(.Enter)
+    assert q.shown == .Outputs && q.chosen == 0
+    q.press(.Down)
+    q.press(.Enter)
+    assert q.shown == .Main && q.targets()[q.chosen] == .Outputs && q.speakers[1].chosen
+    assert deeds(mut q) == change(.Speaker { name: "b" })
+    q.press(.Escape)
+    assert q.closing
+}
+
+test "the first arrow takes the first entry, and Enter needs one" {
+    let q = panel()
+    q.press(.Enter)
+    assert deeds(mut q).is_empty() && !q.closing
+    q.press(.Down)
+    assert q.target() == .Some(.Wifi)
+    q.press(.Enter)
+    assert deeds(mut q) == change(.WifiPower { on: false })
+}
+
+test "keys reach the switches and rows without a list" {
+    let q = panel()
+    for _ in 0..6 { q.press(.Down) }
+    q.press(.Enter)
+    q.press(.Down)
+    q.press(.Enter)
+    assert deeds(mut q) == [Deed.Quiet, Deed.Awake]
+    q.press(.Hit { target: .Update })
+    assert deeds(mut q) == [Deed.Update] && q.closing
+    let s = panel()
+    s.press(.Hit { target: .Settings })
+    assert deeds(mut s) == [Deed.Use { tool: .Settings }] && s.closing
+}
+
+test "keys choose nothing that is not shown" {
+    let low = panel()
+    let _ = low.set_height(700.0)
+    assert !low.targets().contains(.Quiet) && !low.targets().contains(.Awake) && !low.targets().contains(.Update) && !low.targets().contains(.Settings)
+    let song = panel()
+    song.alone = .Player
+    song.press(.Up)
+    song.press(.Enter)
+    assert song.armed is .None && deeds(mut song).is_empty()
+    let sound = panel()
+    sound.alone = .Volume
+    sound.press(.Up)
+    sound.press(.Enter)
+    assert deeds(mut sound) == change(.Mute)
+}
+
+test "choosing a network" {
+    let q = panel()
+    row(mut q, .WifiList, 0)
+    assert deeds(mut q).is_empty()
+    q.press(.Hit { target: .Row { at: 1 } })
+    assert deeds(mut q) == change(.Join { name: "Work" })
+    q.press(.Hit { target: .Row { at: 3 } })
+    assert deeds(mut q) == change(.JoinNew { name: "Cafe" })
+    q.press(.Hit { target: .Row { at: 4 } })
+    assert deeds(mut q).is_empty() && q.error == "Set this one up with nmtui."
+    q.press(.Hit { target: .Row { at: 2 } })
+    assert deeds(mut q).is_empty() && q.asking == .Some("New") && q.error == ""
+}
+
+test "typing a password" {
+    let q = panel()
+    row(mut q, .WifiList, 2)
+    q.press(.Enter)
+    assert deeds(mut q).is_empty()
+    q.press(.Add { text: "pa ss" })
+    q.press(.Add { text: "wö\n" })
+    q.press(.Erase)
+    assert q.secret == "pa ssw"
+    q.press(.Down)
+    q.press(.Left)
+    assert deeds(mut q).is_empty()
+    q.press(.Enter)
+    assert deeds(mut q) == [Deed.Password { name: "New", secret: "pa ssw" }]
+    assert q.secret == "" && q.asking == .None && q.busy == .Some("New")
+    q.done(.JoinNew { name: "New" }, false, true)
+    assert q.error == "Could not join New. Check the password." && q.asking == .Some("New") && q.busy == .None
+    q.press(.Add { text: "x" })
+    q.press(.Escape)
+    assert q.secret == "" && q.asking == .None && q.shown == .Wifi && !q.closing
+    q.press(.Hit { target: .Row { at: 2 } })
+    q.press(.Add { text: "secret" })
+    q.press(.Close)
+    assert q.secret == "" && q.closing
+}
+
+test "the chosen network stays chosen when the list changes" {
+    let q = panel()
+    q.press(.Hit { target: .WifiList })
+    q.press(.Down)
+    q.press(.Down)
+    let again = q.networks.clone()
+    let first = again[0].clone()
+    let third = again[2].clone()
+    again[0] = third
+    again[2] = first
+    q.take_net(.Some(true), again)
+    assert q.chosen == 0 && q.networks[q.chosen].name == "New"
+}
+
+test "choosing a Bluetooth device" {
+    let q = panel()
+    row(mut q, .BluetoothList, 0)
+    assert deeds(mut q) == change(.Disconnect { address: "A1" })
+    q.press(.Hit { target: .Row { at: 1 } })
+    assert deeds(mut q) == change(.Connect { address: "B2" }) && q.busy == .Some("Mouse")
+    q.done(.Connect { address: "B2" }, false, false)
+    assert q.error == "Could not connect Mouse."
+    q.press(.Hit { target: .Pair })
+    assert deeds(mut q) == [Deed.Pair] && q.closing
+}
+
+test "power switches" {
+    let q = panel()
+    q.press(.Hit { target: .Wifi })
+    q.press(.Hit { target: .Bluetooth })
+    q.press(.Hit { target: .Night })
+    assert deeds(mut q) == [Deed.Change { change: .WifiPower { on: false } }, Deed.Change { change: .BluetoothPower { on: false } }, Deed.Night]
+    assert q.wifi_on == .Some(false) && q.night
+}
+
+test "leaving needs a second press" {
+    let q = panel()
+    q.press(.Hit { target: .Session { what: .Restart } })
+    assert deeds(mut q).is_empty() && q.armed == .Some(.Restart)
+    q.now = 5_000_000_000
+    q.press(.Hit { target: .Session { what: .Restart } })
+    assert deeds(mut q).is_empty()
+    q.now = 8_000_000_000
+    q.press(.Hit { target: .Session { what: .PowerOff } })
+    q.press(.Hit { target: .Session { what: .PowerOff } })       // a double click
+    assert deeds(mut q).is_empty() && !q.closing
+    q.now = 8_500_000_000
+    q.press(.Hit { target: .Session { what: .PowerOff } })
+    assert deeds(mut q) == [Deed.Session { what: .PowerOff }] && q.closing
+    let l = panel()
+    l.press(.Hit { target: .Session { what: .Lock } })
+    assert deeds(mut l) == [Deed.Session { what: .Lock }]
+}
+
+test "nothing is chosen for you when devices arrive" {
+    let q = panel()
+    assert q.targets()[q.chosen] == .Wifi
+    q.press(.Down)
+    q.press(.Down)
+    q.take_speakers(q.speakers.clone())
+    assert q.targets()[q.chosen] == .WifiList
+}
+
+test "what the computer does not have" {
+    let q = Quick.new(Look.night())
+    assert q.targets()[0] == .Night && q.targets().len() == 9
+    q.press(.Right)
+    q.press(.Level { to: 0.5 })
+    q.press(.Down)
+    q.press(.Enter)
+    assert deeds(mut q) == [Deed.Night]
+}
+
+test "long lists scroll" {
+    let q = panel()
+    let many: Vec<Network> = []
+    for i in 0..30u64 { many.push(Network { name: "n$i", strength: 1, lock: .Open, active: false, saved: false }) }
+    q.take_net(.Some(true), many)
+    assert !q.set_height(1080.0) && q.rows() == 8
+    assert q.set_height(480.0) && q.rows() == 6
+    assert q.set_height(300.0) && q.rows() == 2
+    q.press(.Hit { target: .WifiList })
+    q.press(.Up)
+    assert q.chosen == 29 && q.top == 28
+}
+
+test "waiting changes: only the last volume counts" {
+    let queue: Vec<Todo> = []
+    for p in 0..10u64 { enqueue(mut queue, Todo { change: .Volume { percent: p }, secret: "", asked: false, new_profile: false }) }
+    enqueue(mut queue, Todo { change: .Mute, secret: "", asked: false, new_profile: false })
+    enqueue(mut queue, Todo { change: .Volume { percent: 70 }, secret: "", asked: false, new_profile: false })
+    assert queue.len() == 2 && queue[0].change == .Volume { percent: 70 } && queue[1].change == .Mute
+}
+
+struct SeenQuick { q: Quick }
+
+fn draw_seen_quick(s: SeenQuick, mut v: ui.View<Tap>) { draw_quick(s.q, mut v) }
+
+fn inside(q: Quick, w: f32, h: f32, id: ui.Id) -> bool {
+    let s = SeenQuick { q: q.clone() }
+    let scene = ui.Scene.open<Tap>(256, w, h)
+    let sh = ui.FakeShell {}
+    // twice: text is measured in the first round
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_seen_quick)
+    scene.invalidate()
+    let _ = scene.step_with(s, mut sh, ui.OutlineText {}, draw_seen_quick)
+    let .Some(r) = scene.rect_of(id) else { return false }
+    r.w > 0.0 && r.h > 0.0 && r.x >= 0.0 && r.x + r.w <= w && r.y >= HEIGHT + 5.0 && r.y + r.h <= h
+}
+
+test "the whole panel fits on a low screen too" {
+    let panel_id = ui.key("all").child("place").child("panel")
+    for (w, h) in [(1920.0f32, 1080.0f32), (853.0f32, 480.0f32)] {
+        let q = panel()
+        let _ = q.set_height(h)
+        assert inside(q, w, h, panel_id)
+        assert inside(q, w, h, panel_id.child("in3").child("session"))
+        row(mut q, .WifiList, 2)
+        q.press(.Add { text: "hunter2" })
+        assert inside(q, w, h, password_id())
+        assert inside(q, w, h, panel_id)
+    }
+}
+
+test "the password is drawn as dots" {
+    assert dots("pö x") == "●●●●"
+    assert dots("") == ""
+}
+
+test "a failed join leaves another password being typed alone" {
+    let q = panel()
+    row(mut q, .WifiList, 2)
+    q.press(.Add { text: "wrong" })
+    q.press(.Enter)
+    q.asking = .Some("Other")
+    q.secret = "half"
+    q.done(.JoinNew { name: "New" }, false, true)
+    assert q.asking == .Some("Other") && q.secret == "half"
+}
+
+test "a saved network with a changed password can be typed again" {
+    let q = panel()
+    row(mut q, .WifiList, 1)
+    assert deeds(mut q) == change(.Join { name: "Work" })
+    q.done(.Join { name: "Work" }, false, false)
+    assert q.asking == .Some("Work")
+    q.press(.Add { text: "new" })
+    q.press(.Enter)
+    assert deeds(mut q) == [Deed.Password { name: "Work", secret: "new" }]
+}
+
+test "a touchpad sends many small steps" {
+    let q = panel()
+    for _ in 0..11u64 { q.press(.Wheel { by: -1.0 }) }
+    assert deeds(mut q).is_empty()
+    for _ in 0..30u64 { q.press(.Wheel { by: -1.0 }) }
+    assert deeds(mut q) == change(.Volume { percent: 50 })
+    q.press(.Wheel { by: 40.0 })
+    assert deeds(mut q) == change(.Volume { percent: 45 })
+}
+
+test "what the player plays" {
+    assert read_media("Playing\nSong\nBand\n") == .Some(Media { title: "Song", artist: "Band", playing: true, art: "" })
+    assert read_media("Paused\nSong\n") == .Some(Media { title: "Song", artist: "", playing: false, art: "" })
+    assert read_media("") is .None
+    assert read_media("Stopped\nSong\nBand") is .None
+}
+
+test "the buttons for other panels close this one, the player keys do not" {
+    let q = panel()
+    q.press(.Use { tool: .Next })
+    assert !q.closing
+    q.press(.Use { tool: .Shot })
+    assert q.closing
+}
+
+test "the player says where the cover is" {
+    let .Some(m) = read_media("Playing\nSong\nBand\nhttps://i.example/cover\n") else { assert false; return }
+    assert m.art == "https://i.example/cover"
+}
+
+test "the time of a song, and a press on its line" {
+    assert minutes(0) == "0:00"
+    assert minutes(65000000) == "1:05"
+    let q = Quick.new(Look.night())
+    q.media = read_media("Playing\nSong\nBand\n\n1000000\n200000000\n")
+    q.seek(0.5)
+    assert q.todo == [Deed.Seek { second: 100 }]
+    q.seek(0.505)                       // within two seconds of it
+    assert q.todo.len() == 1
+}
+
+test "lyrics with times, and the line being sung" {
+    let (lines, timed) = read_lyrics("[00:01.50] one\n[00:04.00] two\n[01:00.00]\n")
+    assert timed && lines.len() == 3
+    assert lines[0].at == 1500000 && lines[0].text == "one"
+    assert lines[2].at == 60000000
+    let q = Quick.new(Look.night())
+    q.lyrics = move lines
+    q.lyrics_timed = true
+    q.media = read_media("Playing\nSong\nBand\n\n5000000\n200000000\n")
+    assert q.sung() == 1
+    let (plain, with) = read_lyrics("just words\n")
+    assert !with && plain.len() == 1
+}
+
+test "the outputs open under the slider and one is taken" {
+    let q = Quick.new(Look.night())
+    q.sources_open = true
+    q.use_speaker(3)                    // there is none
+    assert q.sources_open && q.todo.is_empty()
+}
+
+test "the lyrics appear under the player" {
+    let q = Quick.new(Look.night())
+    q.begun = true
+    q.alone = .Player
+    q.at = 900.0
+    assert !q.lyrics_shown              // off until the key is pressed
+    q.lyrics_shown = true
+    let (lines, _) = read_lyrics("[00:01.00] a\n[00:02.00] b\n")
+    q.lyrics = move lines
+    assert inside(q, 1920.0, 1080.0, ui.key("all").child("place").child("panel").child("lyrics"))
+}
+
+test "each app that plays has its own level" {
+    let apps = streams_of("[{\"index\":617,\"volume\":{\"front-left\":{\"value_percent\":\"40%\"}},\"properties\":{\"application.name\":\"Spotify\"}}]")
+    assert apps.len() == 1 && apps[0].id == 617 && apps[0].percent == 40
+    let q = Quick.new(Look.night())
+    q.take_streams(move apps)
+    q.stream_level(617, 70)
+    assert q.streams[0].percent == 70
+    assert q.todo == [Deed.Stream { id: 617, percent: 70 }]
+}

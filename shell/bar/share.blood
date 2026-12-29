@@ -1,0 +1,130 @@
+/// Screen-sharing picker for xdg-desktop-portal-hyprland (hypr/scripts/share-picker).
+/// Parses the portal's output and window lists and formats the chosen `[SELECTION]` payload.
+namespace bar
+
+@derive(std.Json)
+pub struct ShareRequest {
+    pipe: str = ""
+    windows: str = ""
+    outputs: str = ""
+    allow: bool = false
+}
+
+@derive(Eq)
+pub struct ShareOutput { name: str, primary: bool }
+
+@derive(Eq)
+pub struct ShareWin { id: str, app: str, title: str, address: str, shot: str, icon: str }
+
+/// Parses `XDPH_OUTPUT_SHARING_LIST` (`len:name:x:y:w:h;...`).
+pub fn parse_share_outputs(raw: str, primary: str) -> Vec<ShareOutput> {
+    let out: Vec<ShareOutput> = []
+    let seen: Vec<str> = []
+    for entry in raw.split(";") {
+        if entry.is_empty() { continue }
+        let parts = entry.split(":")
+        if parts.len() < 2 { continue }
+        let name = parts[1].trim()
+        if name.is_empty() || seen.contains(name) { continue }
+        seen.push(name.clone())
+        out.push(ShareOutput { name: name.clone(), primary: !primary.is_empty() && name == primary })
+    }
+    out
+}
+
+/// Formats a decimal address (`u64`) as lowercase `"0x..."` to match Hyprland's `j/clients`.
+pub fn hex_address(n: u64) -> str {
+    if n == 0 { return "0x0" }
+    let hex = "0123456789abcdef"
+    let digits: Vec<str> = []
+    let v = n
+    while v > 0 {
+        let d = v % 16
+        digits.push(hex[d..d + 1].clone())
+        v = v / 16
+    }
+    let out = "0x"
+    let i = digits.len()
+    while i > 0 {
+        i -= 1
+        out.push(digits[i])
+    }
+    out
+}
+
+fn find_marker(s: str, marker: str, from: u64) -> Option<u64> {
+    if marker.is_empty() || from + marker.len() > s.len() { return .None }
+    let i = from
+    while i + marker.len() <= s.len() {
+        if s[i..i + marker.len()] == marker { return .Some(i) }
+        i += 1
+    }
+    .None
+}
+
+/// Parses `XDPH_WINDOW_SHARING_LIST` (`id[HC>]class[HT>]title[HE>]address[HA>]...`).
+pub fn parse_share_windows(raw: str) -> Vec<ShareWin> {
+    let out: Vec<ShareWin> = []
+    let pos: u64 = 0
+    while pos < raw.len() {
+        let end = find_marker(raw, "[HA>]", pos) ?? raw.len()
+        let item = raw[pos..end]
+        pos = if end < raw.len() { end + 5 } else { raw.len() }
+        if item.is_empty() { continue }
+        let .Some(hc) = find_marker(item, "[HC>]", 0) else { continue }
+        let .Some(ht) = find_marker(item, "[HT>]", hc + 5) else { continue }
+        let .Some(he) = find_marker(item, "[HE>]", ht + 5) else { continue }
+        let id = item[0..hc].trim()
+        let app = item[hc + 5..ht]
+        let title = item[ht + 5..he]
+        let addr_text = item[he + 5..item.len()].trim()
+        if id.is_empty() { continue }
+        let addr_num = std.num.parse_u64(addr_text) catch {
+            Malformed { .. } => 0
+            std.Overflow { .. } => 0
+        }
+        let shown = if title.is_empty() { app.clone() } else { title.clone() }
+        out.push(ShareWin { id: id.clone(), app: app.clone(), title: shown, address: if addr_num > 0 { hex_address(addr_num) } else { "" }, shot: "", icon: app.clone() })
+    }
+    out
+}
+
+/// Formats the line written to `share-picker`'s FIFO. Empty string cancels.
+pub fn format_share_answer(what: str, remember: bool) -> str {
+    if what.is_empty() { return "" }
+    "${if remember { "r/" } else { "/" }}$what"
+}
+
+@derive(Eq)
+pub enum ShareTap {
+    Begin
+    Cancel
+    Pick { what: str }
+    ToggleRemember
+    Nothing
+}
+
+pub struct ShareModel {
+    look: Look
+    outputs: Vec<ShareOutput>
+    windows: Vec<ShareWin>
+    remember: bool
+    pictures: Map<str, ui.ImageId> = Map.new()
+    icons: Map<str, ui.ImageId> = Map.new()
+    picked: Option<str> = .None
+    cancelled: bool = false
+    begun: bool = false
+}
+
+impl ui.App<ShareTap> for ShareModel {
+    fn draw(s: ShareModel, mut v: ui.View<ShareTap>) { draw_share(s, mut v) }
+    fn on(mut s: ShareModel, msg: ShareTap, mut _cmds: ui.Cmds<ShareTap>) {
+        match msg {
+            .Begin => s.begun = true
+            .Cancel => s.cancelled = true
+            .Pick { what } => s.picked = .Some(what.clone())
+            .ToggleRemember => s.remember = !s.remember
+            .Nothing => ()
+        }
+    }
+}

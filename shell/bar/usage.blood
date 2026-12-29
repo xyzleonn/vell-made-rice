@@ -1,0 +1,63 @@
+/// How much of the AI plans is used: the limits that `scripts/ai-usage` writes down.
+namespace bar
+
+@derive(Eq)
+pub struct Limit { tool: str, title: str, used: u64, left: u64, ago: u64 }   // left: seconds until it is free again; ago: minutes since it was read
+
+@derive(Copy, Eq)
+pub enum Use {
+    Begin
+    Close
+    Nothing
+    Refresh
+}
+
+pub struct Usage {
+    limits: Option<Vec<Limit>>      // none until the first answer
+    look: Look
+    closing: bool = false
+    begun: bool = false
+    at: f32 = 0.0                  // the bar icon it hangs under; 0 at the right edge
+    refresh: bool = false           // asked for new numbers
+    busy: bool = false              // they are being fetched
+    note: str = ""                  // how that went, for a few seconds
+    tick: u64 = 0                   // turns the button while busy
+}
+
+pub fn last_checked(ago: u64) -> str {
+    if ago == std.u64.MAX { return "Last checked: unknown" }
+    if ago == 0 { return "Last checked: just now" }
+    if ago < 60 { return "Last checked: $ago min ago" }
+    if ago < 1440 { return "Last checked: ${ago / 60} h ago" }
+    "Last checked: ${ago / 1440} d ago"
+}
+
+fn whole_big(text: str) -> u64 {
+    let n = std.num.parse_f64(text.trim().clone()) catch { std.Malformed { .. } => return 0 }
+    if n >= 0.0 { n.to_u64() } else { 0 }
+}
+
+pub fn resets_in(left: u64) -> str {
+    if left == 0 { return "Nothing used yet" }
+    if left >= 86400 { return "Resets in ${left / 86400} d ${left % 86400 / 3600} h" }
+    if left >= 3600 { return "Resets in ${left / 3600} h ${left % 3600 / 60} min" }
+    "Resets in ${std.num.max(left / 60, 1)} min"
+}
+
+impl ui.App<Use> for Usage {
+    fn draw(s: Usage, mut v: ui.View<Use>) { draw_usage(s, mut v) }
+    fn on(mut s: Usage, msg: Use, mut cmds: ui.Cmds<Use>) {
+        match msg {
+            .Begin => s.begun = true
+            .Close => s.closing = true
+            .Nothing => ()
+            .Refresh => {
+                if !s.busy {
+                    s.refresh = true
+                    s.busy = true
+                    s.note = ""
+                }
+            }
+        }
+    }
+}

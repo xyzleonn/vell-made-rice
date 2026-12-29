@@ -1,0 +1,457 @@
+/// The system tray at work. The shell is what programs call the "watcher", they register their icons
+/// with it. One socket to the session bus, nothing here waits.
+namespace bar
+
+@derive(Copy, Eq)
+enum TrayStage { Off, Auth, Hello, Ready }
+
+/// What an answer is about.
+@derive(Copy, Eq)
+enum TrayAsk { About { key: u64 }, Layout { key: u64 }, Main { key: u64, at: f32 } }
+
+/// Left, right and middle button, and the wheel.
+@derive(Copy, Eq)
+pub enum TrayPress { Main, Menu, Other, Up, Down }
+
+/// A menu that was asked for and has not come yet. Later than `until` nobody expects it any more.
+@derive(Copy, Eq)
+struct MenuWish { key: u64, at: f32, until: u64 }
+
+const MENU_PATIENCE: u64 = 3_000_000_000
+const TRAY_LETTER: u64 = 8_000_000      // pictures come along in full
+const TRAY_MOST: u64 = 32               // programs, a broken one could register without end
+
+pub linear struct TrayRun {
+    bus: Option<std.os.Fd>
+    stage: TrayStage
+    serial: u32
+    named: u32                  // the serial of the question for the name
+    got: std.bytes.Bytes
+    out: std.bytes.Bytes
+    next_try: u64
+    items: Vec<TrayItem>
+    count: u64                  // of all items so far
+    mark: u64                   // another one for every change that is seen
+    asked: Map<u32, TrayAsk>
+    maker: Option<Worker>       // decodes the picture of the item in `asked`
+    dirs: Vec<str>
+    wish: Option<MenuWish>
+    open: Option<Sheet<TrayMenu, MenuTap>>
+    boxed: Option<Sheet<TrayBox, BoxTap>>     // the icons, until one is chosen
+}
+
+pub fn TrayRun.new() -> TrayRun needs { std.sys.Env } {
+    TrayRun { bus: .None, stage: .Off, serial: 0, named: 0, got: std.bytes.Bytes.new(), out: std.bytes.Bytes.new(), next_try: 0, items: [], count: 0, mark: 1, asked: Map.new(), maker: .None, dirs: data_dirs(), wish: .None, open: .None, boxed: .None }
+}
+
+pub fn TrayRun.is_open(r: TrayRun) -> bool { r.open is .Some(_) || r.boxed is .Some(_) }
+
+/// The item of the bar that the box and the menus belong to.
+pub fn TrayRun.owner(r: TrayRun) -> str { if r.is_open() { "tray" } else { "" } }
+
+pub fn TrayRun.fd(r: TrayRun) -> Option<i32> { if r.bus is .Some(fd) { .Some(fd.borrow().raw_fd()) } else { .None } }
+
+/// The picture of an item, `ICON_SIDE` wide and high; empty without one.
+pub fn TrayRun.art(r: TrayRun, key: u64) -> Vec<u8> {
+    for t in r.items { if t.key == key { return t.art.clone() } }
+    []
+}
+
+fn TrayRun.item(r: TrayRun, key: u64) -> Option<TrayItem> {
+    for t in r.items { if t.key == key { return .Some(t.clone()) } }
+    .None
+}
+
+fn TrayRun.next(mut r: TrayRun) -> u32 {
+    r.serial += 1
+    r.serial
+}
+
+fn TrayRun.send(mut r: TrayRun, l: Letter) { r.out.push_bytes(l.bytes()) }
+
+fn TrayRun.shut_box(mut r: TrayRun) -> bool needs { ui.WindowHost } {
+    let .Some(s) = std.mem.take(mut r.boxed) else { return false }
+    let gone = s
+    gone.win.close()
+    true
+}
+
+/// Opens the box with the icons under the bar's item at `at`. They are `px` wide, `pt` on the page.
+pub fn TrayRun.show_box(mut r: TrayRun, look: Look, at: f32, px: u64, pt: f32) needs { ui.WindowHost, ui.WaylandHost } {
+    if r.shut() { return }
+    r.boxed = open_sheet("rice-tray-box", TrayBox { look: look, at: at, px: px, pt: pt })
+}
+
+/// Closes the box and the menu. False if neither was open.
+pub fn TrayRun.shut(mut r: TrayRun) -> bool needs { ui.WindowHost } {
+    r.wish = .None
+    let boxed = r.shut_box()
+    let .Some(s) = std.mem.take(mut r.open) else { return boxed }
+    let gone = s
+    gone.win.close()
+    true
+}
+
+fn TrayRun.hang_up(mut r: TrayRun, now: u64) needs { std.sys.Net, ui.WindowHost } {
+    drop_fd(std.mem.replace(mut r.bus, .None))
+    r.stage = .Off
+    r.got.clear()
+    r.out.clear()
+    r.asked = Map.new()
+    r.next_try = now + BUS_RETRY_NS
+    r.items = []
+    r.mark += 1
+    let _ = r.shut()
+}
+
+fn TrayRun.dial(mut r: TrayRun, now: u64) needs { std.sys.Host } {
+    if r.bus is .Some(_) || now < r.next_try { return }
+    r.next_try = now + BUS_RETRY_NS
+    let .Some(path) = bus_socket(std.sys.Env.var("DBUS_SESSION_BUS_ADDRESS") ?? "") else { return }
+    let .Some(uid) = current_uid() else { return }
+    let fd = std.sys.Unix.connect(path) catch { std.sys.IoError { .. } => return }
+    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => { std.sys.Net.close_quiet(move fd); return } }
+    drop_fd(std.mem.replace(mut r.bus, .Some(move fd)))
+    r.stage = .Auth
+    r.serial = 0
+    r.out.push_byte(0u8)
+    r.out.push_str("AUTH EXTERNAL ${hex_of("$uid")}\r\n")
+}
+
+/// Sends what fits. False if the bus is gone.
+fn TrayRun.flush(mut r: TrayRun) -> bool needs { std.sys.Net } {
+    if r.out.is_empty() { return true }
+    let .Some(fd) = std.mem.replace(mut r.bus, .None) else { return false }
+    let ok = true
+    while !r.out.is_empty() {
+        match try std.sys.Net.send_from(fd, r.out, 0) {
+            .Ok(n) => r.out.consume(n)
+            .Err(std.sys.IoError { kind, .. }) => { ok = kind is .WouldBlock; break }
+        }
+    }
+    drop_fd(std.mem.replace(mut r.bus, .Some(move fd)))
+    ok
+}
+
+fn TrayRun.hear(mut r: TrayRun) -> bool needs { std.sys.Net } {
+    let .Some(fd) = std.mem.replace(mut r.bus, .None) else { return false }
+    let ok = true
+    loop {
+        let n = std.sys.Net.recv(fd, mut r.got) catch {
+            std.sys.IoError { kind, .. } => { ok = kind is .WouldBlock; break }
+        }
+        if n == 0 { ok = false; break }
+        if r.got.len() > TRAY_LETTER { break }     // the rest after these have been read
+    }
+    drop_fd(std.mem.replace(mut r.bus, .Some(move fd)))
+    ok
+}
+
+/// One turn of the main loop.
+pub fn TrayRun.round(mut r: TrayRun, look: Look) needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    let now = std.sys.Clock.now()
+    r.dial(now)
+    if r.bus is .Some(_) {
+        if !r.hear() { r.hang_up(now) } else if r.stage == .Auth {
+            if take_sasl_line(mut r.got) is .Some(line) {
+                if line.starts_with("OK ") {
+                    r.out.push_str("BEGIN\r\n")
+                    let serial = r.next()
+                    r.send(hello_letter(serial))
+                    r.stage = .Hello
+                } else { r.hang_up(now) }
+            }
+        } else {
+            loop {
+                match take_letter_of(mut r.got, TRAY_LETTER) {
+                    .None => break
+                    .Some(.None) => { r.hang_up(now); break }
+                    .Some(.Some(l)) => r.read(l, look, now)
+                }
+            }
+        }
+        r.ask_items()
+        if r.bus is .Some(_) && !r.flush() { r.hang_up(now) }
+    }
+    r.make_art()
+    r.pump_box(look)
+    r.pump(look)
+}
+
+fn TrayRun.read(mut r: TrayRun, l: Letter, look: Look, now: u64) needs { ui.WindowHost, ui.WaylandHost } {
+    if r.stage == .Hello {
+        if l.answers != 1u32 { return }
+        r.stage = .Ready
+        for rule in ["type='signal',sender='org.freedesktop.DBus',interface='org.freedesktop.DBus',member='NameOwnerChanged'", "type='signal',interface='$ITEM_IFACE'", "type='signal',interface='$MENU_IFACE'"] {
+            let serial = r.next()
+            r.send(add_match_letter(serial, rule))
+        }
+        r.named = r.next()
+        r.send(name_letter(r.named))
+        return
+    }
+    match l.kind {
+        DBUS_CALL => r.serve(l)
+        DBUS_SIGNAL => r.noted(l)
+        _ => r.answered(l, look, now)
+    }
+}
+
+/// Now programs come to us. Those that run already see the new owner and register again.
+fn TrayRun.begin(mut r: TrayRun) {
+    let serial = r.next()
+    r.send(signal_letter(serial, "StatusNotifierHostRegistered", ""))
+}
+
+fn TrayRun.noted(mut r: TrayRun, l: Letter) needs { ui.WindowHost } {
+    if l.sender == "org.freedesktop.DBus" {
+        let b = Reader { from: l.body.clone(), at: 0 }
+        let name = b.text() ?? ""
+        if l.member == "NameAcquired" && name == WATCHER { r.begin() }
+        if l.member == "NameLost" && name == WATCHER { r.items = []; r.mark += 1 }
+        if l.member == "NameOwnerChanged" {
+            let _ = b.text()
+            if (b.text() ?? "?").is_empty() { r.lose(name) }
+        }
+        return
+    }
+    if l.interface == ITEM_IFACE { for t in mut r.items { if t.owner == l.sender && t.path == l.path { t.stale = true } } }
+    if l.interface == MENU_IFACE {
+        let key = if r.open is .Some(s) { s.app.item } else { return }
+        let .Some(t) = r.item(key) else { return }
+        if t.owner == l.sender && t.menu == l.path { r.ask_menu(t) }
+    }
+}
+
+/// A program is gone, and its icons with it.
+fn TrayRun.lose(mut r: TrayRun, name: str) needs { ui.WindowHost } {
+    let kept: Vec<TrayItem> = []
+    let gone: Vec<TrayItem> = []
+    for t in r.items { if t.owner == name || t.bus == name { gone.push(t.clone()) } else { kept.push(t.clone()) } }
+    if gone.is_empty() { return }
+    r.items = kept
+    r.mark += 1
+    for t in gone {
+        let serial = r.next()
+        r.send(signal_letter(serial, "StatusNotifierItemUnregistered", "${t.bus}${t.path}"))
+        if r.open is .Some(s) && s.app.item == t.key { let _ = r.shut() }
+    }
+}
+
+fn TrayRun.serve(mut r: TrayRun, l: Letter) {
+    let serial = r.next()
+    if l.member != "RegisterStatusNotifierItem" {
+        if !l.quiet { r.send(watcher_answer(l, serial, r.items)) }
+        return
+    }
+    let b = Reader { from: l.body.clone(), at: 0 }
+    let place: Option<(str, str)> = if l.shape == "s" { item_place(b.text() ?? "", l.sender) } else { .None }
+    let .Some((bus, path)) = place else {
+        if !l.quiet { r.send(error_letter(serial, l.sender, l.serial, "org.freedesktop.DBus.Error.InvalidArgs", "No such item")) }
+        return
+    }
+    if !l.quiet { r.send(reply_letter(serial, l.sender, l.serial)) }
+    for t in mut r.items { if t.owner == l.sender && t.path == path { t.stale = true; return } }
+    if r.items.len() >= TRAY_MOST { return }
+    r.count += 1
+    r.items.push(TrayItem { key: r.count, bus: bus.clone(), owner: l.sender.clone(), path: path.clone() })
+    let news = r.next()
+    r.send(signal_letter(news, "StatusNotifierItemRegistered", "$bus$path"))
+}
+
+/// Asks those that have changed, each one question at a time.
+fn TrayRun.ask_items(mut r: TrayRun) {
+    if r.stage != .Ready { return }
+    for i in 0..r.items.len() {
+        if !r.items[i].stale || r.items[i].asking { continue }
+        r.items[i].stale = false
+        r.items[i].asking = true
+        let serial = r.next()
+        r.asked.insert(serial, TrayAsk.About { key: r.items[i].key })
+        r.send(about_item_letter(serial, r.items[i]))
+    }
+}
+
+fn TrayRun.ask_menu(mut r: TrayRun, t: TrayItem) {
+    let serial = r.next()
+    r.asked.insert(serial, TrayAsk.Layout { key: t.key })
+    r.send(layout_letter(serial, t))
+}
+
+fn TrayRun.answered(mut r: TrayRun, l: Letter, look: Look, now: u64) needs { ui.WindowHost, ui.WaylandHost } {
+    let .Some(ask) = r.asked.remove(l.answers) else { return }
+    let ok = l.kind == DBUS_REPLY
+    match ask {
+        .About { key } => {
+            for t in mut r.items {
+                if t.key != key { continue }
+                let before = (t.known, t.status.clone(), t.title.clone())
+                t.asking = false
+                if ok && t.take(l) && before != (t.known, t.status.clone(), t.title.clone()) { r.mark += 1 }
+            }
+        }
+        .Main { key, at } => { if !ok { r.want_menu(key, at, now) } }
+        .Layout { key } => {
+            let rows: Option<Vec<MenuRow>> = if ok { read_menu(l) } else { .None }
+            let .Some(rows) = rows else { return }
+            if std.mem.take(mut r.open) is .Some(open) {
+                let s = open
+                if s.app.item == key { s.app.renew(rows); s.scene.invalidate() }
+                r.open = .Some(s)
+                return
+            }
+            let .Some(wish) = r.wish else { return }
+            if wish.key != key { return }
+            r.wish = .None
+            if now > wish.until || rows_under(rows, 0u32).is_empty() { return }
+            let _ = r.shut_box()
+            r.open = open_sheet("rice-tray", TrayMenu { look: look, at: wish.at, item: key, rows: rows })
+        }
+    }
+}
+
+fn TrayRun.want_menu(mut r: TrayRun, key: u64, at: f32, now: u64) {
+    let .Some(t) = r.item(key) else { return }
+    if t.menu.is_empty() { return }
+    r.wish = .Some(MenuWish { key: key, at: at, until: now + MENU_PATIENCE })
+    let serial = r.next()
+    r.send(about_to_show_letter(serial, t, 0u32))
+    r.ask_menu(t)
+}
+
+/// The mouse did something to an item of the box that hangs at `at`.
+fn TrayRun.press(mut r: TrayRun, key: u64, press: TrayPress, at: f32) needs { std.sys.Clock } {
+    let .Some(t) = r.item(key) else { return }
+    let now = std.sys.Clock.now()
+    let x = at.to_i32()
+    let y = HEIGHT.to_i32()
+    if !t.menu.is_empty() && (press == .Menu || (press == .Main && t.only_menu)) { r.want_menu(key, at, now); return }
+    let serial = r.next()
+    match press {
+        // some only have a menu and do not say so: they answer with an error
+        .Main => { r.asked.insert(serial, TrayAsk.Main { key: key, at: at }); r.send(press_letter(serial, t, "Activate", x, y)) }
+        .Menu => r.send(press_letter(serial, t, "ContextMenu", x, y))
+        .Other => r.send(press_letter(serial, t, "SecondaryActivate", x, y))
+        .Up => r.send(scroll_letter(serial, t, -120))
+        .Down => r.send(scroll_letter(serial, t, 120))
+    }
+}
+
+const TRAY_THEMES: str = "Papirus-Dark Papirus hicolor Adwaita"
+const TRAY_SIZES: str = "24x24 22x22 scalable 48x48 64x64 32x32 128x128 256x256 symbolic 16x16"
+const TRAY_KINDS: str = "panel status apps actions devices"
+
+/// The file of a tray icon. Unlike `find_icon` without the tiles made for the launcher, and with the
+/// program's own folder first.
+fn tray_icon(name: str, own: str, dirs: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if name.starts_with("/") { return if there(name) { .Some(name.clone()) } else { .None } }
+    if name.is_empty() || name.contains("/") { return .None }
+    let roots: Vec<str> = []
+    if own.starts_with("/") {
+        for end in ["svg", "png"] { if there("$own/$name.$end") { return .Some("$own/$name.$end") } }
+        roots.push("$own/hicolor")
+    }
+    for theme in TRAY_THEMES.split(" ") { for d in dirs { roots.push("$d/icons/$theme") } }
+    for root in roots {
+        if !there(root) { continue }
+        for size in TRAY_SIZES.split(" ") {
+            for kind in TRAY_KINDS.split(" ") {
+                for end in ["svg", "png"] { if there("$root/$size/$kind/$name.$end") { return .Some("$root/$size/$kind/$name.$end") } }
+            }
+        }
+    }
+    for d in dirs { for end in ["svg", "png"] { if there("$d/pixmaps/$name.$end") { return .Some("$d/pixmaps/$name.$end") } } }
+    .None
+}
+
+/// Makes the pictures that are due, one after the other. Files are decoded by a process of their own.
+fn TrayRun.make_art(mut r: TrayRun) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if std.mem.replace(mut r.maker, .None) is .Some(w) {
+        let m = move w
+        let more = read_now(mut m.child, mut m.got)
+        if more && std.sys.Clock.now() - m.since < ICON_PATIENCE { stop_worker(std.mem.replace(mut r.maker, .Some(move m))); return }
+        let pixels = m.got.view_of().to_vec()
+        for t in mut r.items { if "${t.key}" == m.asked { t.art = if !more && pixels.len() == ICON_BYTES { pixels.clone() } else { t.shown_pixels() }; t.stamp += 1 } }
+        r.mark += 1
+        stop_worker(.Some(move m))
+    }
+    for t in mut r.items {
+        if !t.redraw { continue }
+        t.redraw = false
+        if tray_icon(t.shown_icon(), t.theme, r.dirs) is .Some(path) {
+            stop_worker(std.mem.replace(mut r.maker, begin_worker(["/proc/self/exe", "icon", path], "${t.key}")))
+            return
+        }
+        t.art = t.shown_pixels()
+        t.stamp += 1
+        r.mark += 1
+    }
+}
+
+/// The pictures of the box belong to its window.
+fn take_signs(mut s: Sheet<TrayBox, BoxTap>, r: TrayRun) needs { ui.WindowHost } {
+    if s.app.mark == r.mark { return }
+    s.app.mark = r.mark
+    let next: Vec<TrayKey> = []
+    for t in tray_signs(r.items) {
+        let old: Option<TrayKey> = for k in s.app.signs { if k.key == t.key { break .Some(k.clone()) } } else { .None }
+        if old is .Some(k) && k.stamp == t.stamp { next.push(k); continue }
+        let id = if old is .Some(k) { k.art } else { ui.ImageId.none() }
+        let art = r.art(t.key)
+        if !art.is_empty() { id = s.win.replace_image(id, sign_pixels(art, s.app.px), s.app.px, s.app.px) } else if !id.is_none() { s.win.release_image(id); id = ui.ImageId.none() }
+        next.push(TrayKey { key: t.key, stamp: t.stamp, art: id })
+    }
+    for k in s.app.signs { if !(for n in next { if n.key == k.key { break true } } else { false }) { s.win.release_image(k.art) } }
+    s.app.signs = next
+    s.scene.invalidate()
+}
+
+/// One turn of the open box.
+fn TrayRun.pump_box(mut r: TrayRun, look: Look) needs { ui.WindowHost, std.sys.Host } {
+    let .Some(open) = std.mem.take(mut r.boxed) else { return }
+    let s = open
+    if s.app.look != look { s.app.look = look; s.scene.invalidate() }
+    take_signs(mut s, r)
+    let alive = s.round(10)
+    let closing = !alive || s.app.closing || s.app.signs.is_empty()
+    let got = std.mem.take(mut s.app.got)
+    let at = s.app.at
+    r.boxed = .Some(s)
+    for (key, press) in got {
+        let menu = if r.item(key) is .Some(t) { !t.menu.is_empty() && (press == .Menu || (press == .Main && t.only_menu)) } else { false }
+        r.press(key, press, at)
+        // it stays until the menu takes its place, and while the wheel turns
+        if !menu && press != .Up && press != .Down { closing = true }
+    }
+    if closing { let _ = r.shut_box() }
+    if !got.is_empty() && !r.flush() { r.hang_up(std.sys.Clock.now()) }
+}
+
+/// One turn of the open menu.
+fn TrayRun.pump(mut r: TrayRun, look: Look) needs { ui.WindowHost, std.sys.Host } {
+    let .Some(open) = std.mem.take(mut r.open) else { return }
+    let s = open
+    if s.app.look != look { s.app.look = look; s.scene.invalidate() }
+    let alive = s.round(10)
+    let closing = !alive || s.app.closing
+    let clicked = std.mem.take(mut s.app.clicked)
+    let opened = std.mem.take(mut s.app.opened)
+    let key = s.app.item
+    r.open = .Some(s)
+    if closing { let _ = r.shut() }
+    let .Some(t) = r.item(key) else { return }
+    if opened is .Some(id) {
+        let serial = r.next()
+        r.send(about_to_show_letter(serial, t, id))
+        r.ask_menu(t)
+    }
+    if clicked is .Some(id) { let serial = r.next(); r.send(chosen_letter(serial, t, id)) }
+    if (opened is .Some(_) || clicked is .Some(_)) && !r.flush() { r.hang_up(std.sys.Clock.now()) }
+}
+
+pub fn TrayRun.close(move r: TrayRun) needs { ui.WindowHost, std.sys.Host } {
+    let _ = r.shut()
+    let TrayRun { bus, maker, .. } = move r
+    drop_fd(move bus)
+    stop_worker(move maker)
+}

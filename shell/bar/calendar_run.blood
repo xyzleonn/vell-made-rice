@@ -1,0 +1,47 @@
+/// The window of the calendar.
+namespace bar
+
+pub linear struct CalendarRun { open: Option<Sheet<Calendar, Day>> }
+
+pub fn CalendarRun.new() -> CalendarRun { CalendarRun { open: .None } }
+
+pub fn CalendarRun.is_open(r: CalendarRun) -> bool { r.open is .Some(_) }
+
+fn today() -> Date needs { std.sys.Clock } {
+    match try std.time.local(std.sys.Clock.wall()) {
+        .Ok(t) => Date { year: whole(std.time.format_civil(t, "%Y")) ?? 2000, month: whole(std.time.format_civil(t, "%m")) ?? 1, day: whole(std.time.format_civil(t, "%d")) ?? 1 }
+        .Err(_) => Date { year: 2000, month: 1, day: 1 }
+    }
+}
+
+/// Opens the calendar, or closes it.
+pub fn CalendarRun.toggle(mut r: CalendarRun, look: Look) -> bool needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    if r.is_open() { r.shut(); return true }
+    let app = Calendar.new(today())
+    app.look = look
+    let .Some(sheet) = open_sheet("rice-calendar", move app) else { return false }
+    r.open = .Some(sheet)
+    true
+}
+
+pub fn CalendarRun.shut(mut r: CalendarRun) needs { ui.WindowHost } {
+    if std.mem.take(mut r.open) is .Some(s) {
+        let gone = s
+        gone.win.close()
+    }
+}
+
+pub fn CalendarRun.round(mut r: CalendarRun, look: Look) needs { ui.WindowHost, std.sys.Host } {
+    let .Some(open) = std.mem.take(mut r.open) else { return }
+    let s = open
+    if s.app.look != look { s.app.look = look; s.scene.invalidate() }
+    let alive = s.round(10)
+    let closing = !alive || s.app.closing
+    r.open = .Some(s)
+    if closing { r.shut() }
+}
+
+pub fn CalendarRun.close(move r: CalendarRun) needs { ui.WindowHost } {
+    r.shut()
+    let CalendarRun { .. } = move r
+}

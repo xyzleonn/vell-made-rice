@@ -1,0 +1,525 @@
+/// The services behind keep.blood: what has to run whether a panel is open or not. Looked at once a second.
+namespace bar
+
+/// A program that listens to us or gets signals.
+linear struct Hand { child: std.sys.IoChild, what: str, since: u64 }
+
+fn begin_hand(words: Vec<str>, what: str) -> Option<Hand> needs { std.sys.Process, std.sys.Clock } {
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() { cmd.args.push(words[i].clone()) }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true }) catch { std.sys.IoError { .. } => return .None }
+    .Some(Hand { child: child, what: what.clone(), since: std.sys.Clock.now() })
+}
+
+fn drop_hand(move h: Option<Hand>) needs { std.sys.Process } {
+    match move h {
+        .Some(old) => { let Hand { child, .. } = move old; child.abort() }
+        .None => ()
+    }
+}
+
+/// `INT` lets a recorder finish its file, `USR1` makes the replay save one.
+fn Hand.signal(h: Hand, name: str) needs { std.sys.Process } { launch(["kill", "-s", name.clone(), "--", "${h.child.pid()}"]) }
+
+fn say_as(app: str, urgent: bool, icon: str, title: str, body: str) needs { std.sys.Process } {
+    launch(["notify-send", "-a", app.clone(), "-u", if urgent { "critical" } else { "normal" }, "-i", icon.clone(), "--", title.clone(), body.replace("&", "&amp;").replace("<", "&lt;")])
+}
+
+/// What the shell remembers so that a restart does not tell it twice.
+@derive(std.Json)
+struct Told { dates: Vec<str> = [], disks: std.Map<str, u64> = std.Map.new(), rain: u64 = 0 }
+
+@derive(std.Json)
+struct TunnelNews { state: str = "", killSwitch: bool = false, event: str = "" }
+
+/// What is filmed.
+@derive(Copy, Eq, Show)
+pub enum Film { Screen, Area, Gif }
+
+pub linear struct Keeper {
+    set: KeepSettings
+    mark: i64              // of settings.json
+    ticks: u64             // seconds since the start
+    turn: u64              // of the windows that were looked at last
+    // games
+    game: Option<str>      // the monitor one is open on
+    gaming: bool           // game mode is on
+    calm: u64              // when it goes off
+    // the VPN
+    tunnel: Option<Worker>
+    tunnel_next: u64
+    state: str
+    asked: bool            // connected, or not wanted, since the login
+    tries: u64
+    login: Option<Worker>
+    login_next: u64
+    // the calendar
+    dates: Vec<Coming>
+    dates_job: Option<Worker>
+    dates_mark: i64
+    fetched: Option<Worker>
+    told: Told
+    // warnings
+    cpu: Heat
+    gpu: Heat
+    smi: Option<Worker>
+    df: Option<Worker>
+    sky: Option<Worker>
+    // the last session
+    session: Option<Session>
+    look_at: u64           // when the windows are written down, 0 for not at all
+    frozen: u64
+    // sound
+    output: str
+    output_job: Option<Worker>
+    filter: Option<Hand>
+    curve: str
+    filter_next: u64
+    fails: u64
+    // clips and films
+    replay: Option<Hand>
+    replay_over: bool      // it ended by itself: not again before the next game
+    film: Option<Hand>
+    film_file: str
+    film_since: u64
+    gif: Option<Worker>
+    icons: Option<u64>     // of the apps that have their icons
+    day: str
+    updates_job: Option<Worker>
+}
+
+fn state_file(name: str) -> str needs { std.sys.Env } { home(".local/state/rice/$name") }
+fn script(name: str) -> str needs { std.sys.Env } { home(".config/hypr/scripts/$name") }
+
+fn save_state(name: str, text: str) needs { std.sys.Env, std.sys.Fs } {
+    std.sys.Fs.make_dir_all(home(".local/state/rice")) catch { std.sys.IoError { .. } => return }
+    let path = state_file(name)
+    std.sys.Fs.write("$path.new", std.bytes.of_str(text)) catch { std.sys.IoError { .. } => return }
+    std.sys.Fs.rename("$path.new", path) catch { std.sys.IoError { .. } => () }
+}
+
+pub fn Keeper.new() -> Keeper needs { std.sys.Env, std.sys.Fs } {
+    let told = std.json.decode<Told>(small(state_file("told.json"))) catch { std.json.Bad { .. } => Told {} }
+    Keeper {
+        set: KeepSettings {}, mark: 0, ticks: 0, turn: 0, game: .None, gaming: false, calm: 3
+        tunnel: .None, tunnel_next: 0, state: "", asked: false, tries: 0, login: .None, login_next: 0
+        dates: [], dates_job: .None, dates_mark: 0, fetched: .None, told: told
+        cpu: Heat {}, gpu: Heat {}, smi: .None, df: .None, sky: .None
+        session: .None, look_at: 0, frozen: 0
+        output: "", output_job: .None, filter: .None, curve: "", filter_next: 0, fails: 0
+        replay: .None, replay_over: false, film: .None, film_file: "", film_since: 0, gif: .None
+        icons: .None, day: "", updates_job: .None
+    }
+}
+
+fn changed_at(path: str) -> i64 needs { std.sys.Fs } {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return 0 }
+    s.modified.ns
+}
+
+fn local_now() -> str needs { std.sys.Clock } {
+    let t = std.time.local(std.sys.Clock.wall()) catch { std.sys.IoError { .. } => return "" }
+    std.time.format_civil(t, "%Y-%m-%dT%H:%M")
+}
+
+/// Once a second.
+pub fn Keeper.tick(mut k: Keeper, w: World) needs { std.sys.Host } {
+    k.ticks += 1
+    let mark = changed_at(settings_path())
+    if mark != k.mark {
+        let text = small(settings_path())
+        match try std.json.decode<KeepSettings>(text) {
+            .Ok(set) => { k.set = set; k.mark = mark }
+            .Err(_) => ()       // half written, it is read again
+        }
+    }
+    k.games(w)
+    k.vpn()
+    k.calendar()
+    k.warn()
+    k.remember(w)
+    k.equalize()
+    k.clips()
+    k.filming()
+    // Count pending package updates at 45s after startup and every 3 hours (no idle shell+sleep process).
+    if k.updates_job is .None && (k.ticks == 45 || (k.ticks > 45 && (k.ticks - 45) % 10800 == 0)) {
+        stop_worker(std.mem.replace(mut k.updates_job, begin_worker(["sh", "-c", COUNT_UPDATES], "")))
+    }
+    let _ = finished(mut k.updates_job)
+    // the icons of apps, new ones and the calendar's with its date; the colors after an update of their templates
+    let day = local_now()
+    if k.ticks >= 3 && day.len() > 10 && (w.apps_mark != k.icons || day[0..10] != k.day) {
+        if k.day.is_empty() { launch(["sh", "-c", RECOLOR]) }
+        k.icons = w.apps_mark
+        k.day = day[0..10].clone()
+        launch(["nice", script("app-icons")])
+    }
+}
+
+const RECOLOR: str = "cd ~/.config && s=~/.local/state/rice/colors.json && [ -n \"$$(find matugen hypr/scripts/recolor rice/themes -type f -newer \"$$s\" 2>/dev/null | head -n1)\" ] && p=$$(jq -r '.wallpapers[.primary] // (.wallpapers | to_entries[0].value) // empty' rice/settings.json) && [ -n \"$$p\" ] && exec hypr/scripts/recolor \"$$p\""
+
+/// While a game is open, popups stay in the list and hyprland.lua leaves out blur, shadows and animations.
+/// It looks for the file `rice-game`.
+fn Keeper.games(mut k: Keeper, w: World) needs { std.sys.Host } {
+    if w.turn != k.turn {
+        k.turn = w.turn
+        let was = k.game is .Some(_)
+        k.game = .None
+        let windows = std.json.decode<Vec<RawOpen>>(w.clients) catch { std.json.Bad { .. } => [] }
+        for i in 0..windows.len() {
+            if !is_game(windows[i].class) { continue }
+            let on = ""
+            for m in w.monitors { if m.id == windows[i].monitor { on = m.name.clone() } }
+            k.game = .Some(on)
+            break
+        }
+        if was && k.game is .None { k.calm = k.ticks + 3 }     // games often close one window before they open the next
+        if !was && k.game is .Some(_) { k.replay_over = false }
+        if k.look_at == 0 { k.look_at = k.ticks + 15 }
+    }
+    let wanted = k.set.gameMode && k.game is .Some(_)
+    if wanted == k.gaming && k.calm == 0 { return }
+    if !wanted && k.ticks < k.calm { return }
+    k.calm = 0
+    k.gaming = wanted
+    let file = "${std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"}/rice-game"
+    if there(file) != wanted {
+        if wanted { std.sys.Fs.write(file, []) catch { std.sys.IoError { .. } => () } } else { std.sys.Fs.remove(file) catch { std.sys.IoError { .. } => () } }
+        launch(["hyprctl", "reload"])
+    }
+    launch(["makoctl", "mode", if wanted { "-a" } else { "-r" }, "game"])
+}
+
+// the VPN
+
+fn threadgate() -> str needs { std.sys.Env } { home(".local/bin/threadgate") }
+
+fn Keeper.vpn(mut k: Keeper) needs { std.sys.Host } {
+    if k.tunnel is .None && k.ticks >= k.tunnel_next {
+        k.tunnel_next = k.ticks + 5
+        if there(threadgate()) { stop_worker(std.mem.replace(mut k.tunnel, begin_worker(helper([threadgate(), "watch"]), ""))) }
+    }
+    if std.mem.replace(mut k.tunnel, .None) is .Some(w) {
+        let running = move w
+        let more = read_now(mut running.child, mut running.got)
+        for line in take_lines(mut running.got) {
+            let news = std.json.decode<TunnelNews>(line) catch { std.json.Bad { .. } => continue }
+            k.state = news.state.clone()
+            match news.event {
+                "interrupted" => say_as("Threadgate", false, "network-vpn", "VPN interrupted", "The server does not answer.")
+                "recovered" => say_as("Threadgate", false, "network-vpn", "VPN is back", "The server answers again.")
+                "dropped" => say_as("Threadgate", true, "network-vpn", "VPN is off", if news.killSwitch { "The tunnel went down. The kill switch blocks the internet. Click the shield to reconnect." } else { "The tunnel went down. Your traffic now runs without the VPN." })
+                _ => ()
+            }
+        }
+        if more { stop_worker(std.mem.replace(mut k.tunnel, .Some(move running))) } else { stop_worker(.Some(move running)); k.state = "" }
+    }
+    // Connects once for each login. The file lies in a folder that is gone after logging out, so a
+    // restart of the shell does not undo what was switched by hand.
+    if !k.asked && (k.state == "disconnected" || k.state == "secured") {
+        k.asked = true
+        let file = "${std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"}/rice-vpn"
+        if k.set.vpnAuto && k.state == "disconnected" && !there(file) {
+            std.sys.Fs.write(file, []) catch { std.sys.IoError { .. } => return }
+            k.tries = 5
+            k.login_next = k.ticks
+        }
+    }
+    let over = finished(mut k.login) is .Some(_)
+    if over && k.state == "secured" { k.tries = 0 }
+    if over && k.tries == 0 && k.state == "disconnected" { say_as("Threadgate", true, "network-vpn", "VPN is not connected", "It did not work after the login. Click the shield for details.") }
+    if k.tries > 0 && k.login is .None && k.ticks >= k.login_next {
+        if k.state == "secured" { k.tries = 0; return }
+        if k.state != "disconnected" { return }
+        // the network may need a moment
+        k.tries -= 1
+        k.login_next = k.ticks + 10
+        stop_worker(std.mem.replace(mut k.login, begin_worker([threadgate(), "up"], "")))
+    }
+}
+
+/// On or off, from a key.
+pub fn Keeper.toggle_vpn(mut k: Keeper) -> bool needs { std.sys.Host } {
+    if !there(threadgate()) { return false }
+    k.asked = true
+    k.tries = 0
+    launch(["sh", "-c", "\"$$0\" toggle >/dev/null 2>&1 || notify-send -a Threadgate -i network-vpn 'VPN needs attention' 'Switching it did not fully work. Click the shield for details.'", threadgate()])
+    true
+}
+
+// the calendar
+
+fn Keeper.calendar(mut k: Keeper) needs { std.sys.Host } {
+    if k.set.remindBefore <= 0 { return }
+    if k.ticks % 900 == 8 && small(state_file("calendars.json")).len() > 2 { stop_worker(std.mem.replace(mut k.fetched, begin_worker([script("calendar"), "refresh"], ""))) }
+    let again = finished(mut k.fetched) is .Some(_)
+    let mark = if k.ticks % 10 == 5 { changed_at(home("Documents/Calendar/calendar.ics")) } else { k.dates_mark }
+    if k.dates_job is .None && (again || mark != k.dates_mark || k.ticks % 3600 == 5) {
+        k.dates_mark = mark
+        // as many days as are left until the next look, and some more
+        let (now, later) = (std.sys.Clock.wall(), std.time.Timestamp { ns: std.sys.Clock.wall().ns + 3 * 86400 * 1_000_000_000 })
+        let first = std.time.local(now) catch { std.sys.IoError { .. } => return }
+        let last = std.time.local(later) catch { std.sys.IoError { .. } => return }
+        stop_worker(std.mem.replace(mut k.dates_job, begin_worker([script("calendar"), "list", std.time.format_civil(first, "%Y-%m-%d"), std.time.format_civil(last, "%Y-%m-%d")], "")))
+    }
+    if finished(mut k.dates_job) is .Some(text) && read_dates(text) is .Some(all) { k.dates = all }
+    if k.dates.is_empty() || k.ticks % 5 != 0 { return }
+    let now = local_now()
+    let list = due(k.dates, now, k.set.remindBefore, k.told.dates)
+    if list.is_empty() { return }
+    for e in list {
+        k.told.dates.push(date_key(e))
+        while k.told.dates.len() > 50 { let _ = k.told.dates.try_remove(0) }
+        let minutes = (minutes_of(e.start) ?? 0) - (minutes_of(now) ?? 0)
+        let when = "${if minutes > 0 { "In $minutes min" } else { "Now" }}, ${e.start[11..16]}"
+        let title = if e.title.is_empty() { "Event" } else { e.title.clone() }
+        // critical: it shows up in quiet times too and waits for a click
+        if e.link.starts_with("https://") {
+            launch(["sh", "-c", "[ \"$$(timeout 2h notify-send -a Calendar -u critical -i x-office-calendar -A default=Join -- \"$$2\" \"$$3\")\" != default ] || exec xdg-open \"$$1\"", "sh", e.link.clone(), title, "$when\nClick to join"])
+        } else { say_as("Calendar", true, "x-office-calendar", title, if e.r#where.is_empty() { when } else { "$when  ·  ${e.r#where.replace("\n", ", ")}" }) }
+    }
+    save_state("told.json", std.json.encode(k.told))
+}
+
+// warnings
+
+/// The temperature of the processor. 0 if nobody knows it.
+fn cpu_heat() -> u64 needs { std.sys.Fs } {
+    let all = std.sys.Fs.list("/sys/class/hwmon") catch { std.sys.IoError { .. } => return 0 }
+    for e in all {
+        let name = small("/sys/class/hwmon/${e.name}/name")
+        if name == "k10temp" || name == "zenpower" || name == "coretemp" { return (whole_big(small("/sys/class/hwmon/${e.name}/temp1_input")) + 500) / 1000 }
+    }
+    0
+}
+
+fn hot(part: str, temp: u64) needs { std.sys.Process } { say_as("Computer", true, "dialog-warning", "The $part is hot", "$temp °C for a while now. Look at the fans and what is running.") }
+
+fn Keeper.warn(mut k: Keeper) needs { std.sys.Host } {
+    if k.ticks % 60 == 30 {
+        if k.set.warnHeat {
+            let temp = cpu_heat()
+            if k.cpu.look(temp, k.set.warnCpuAt) { hot("CPU", temp) }
+            if k.ticks % 120 == 30 && there("/usr/bin/nvidia-smi") { stop_worker(std.mem.replace(mut k.smi, begin_worker(["nvidia-smi", "--query-gpu=temperature.gpu", "--format=csv,noheader,nounits"], ""))) }
+        }
+        if k.set.warnDisk { stop_worker(std.mem.replace(mut k.df, begin_worker(["df", "-B1", "--output=source,used,avail,size,target"], ""))) }
+        // asked for only where a place was chosen
+        if k.set.warnRain && !k.set.placeName.is_empty() && k.ticks % 1800 == 90 {
+            stop_worker(std.mem.replace(mut k.sky, begin_worker(["curl", "-sf", "--max-time", "15", "https://api.open-meteo.com/v1/forecast?latitude=${k.set.placeLat}&longitude=${k.set.placeLon}&current=weather_code&hourly=weather_code,precipitation_probability&timezone=auto&forecast_days=2"], "")))
+        }
+    }
+    if finished(mut k.smi) is .Some(text) {
+        let temp: u64 = 0
+        for line in text.lines() { temp = std.num.max(temp, whole_big(line.trim().clone())) }
+        if k.gpu.look(temp, k.set.warnGpuAt) { hot("GPU", temp) }
+    }
+    if finished(mut k.df) is .Some(text) {
+        let (list, told) = full(read_disks(text), k.told.disks, k.set.warnDiskAt, seconds_now())
+        let changed = told.len() != k.told.disks.len() || !list.is_empty()
+        k.told.disks = told
+        for d in list { say_as("Computer", false, "drive-harddisk", "Disk ${d.name} is ${percent_full(d)} % full", "${d.free / 1_000_000_000} GB free.") }
+        if changed { save_state("told.json", std.json.encode(k.told)) }
+    }
+    if finished(mut k.sky) is .Some(text) && seconds_now() > k.told.rain + 6 * 3600 && rain(text) is .Some(r) {
+        let (kind, time, chance) = r
+        k.told.rain = seconds_now()
+        save_state("told.json", std.json.encode(k.told))
+        say_as("Weather", false, "weather-showers", "$kind around $time", "$chance % likely in ${k.set.placeName}.")
+    }
+}
+
+// the last session
+
+/// Where the shell inside a terminal is.
+fn folder_of(pid: i64) -> str needs { std.sys.Fs } {
+    let child = small("/proc/$pid/task/$pid/children").split(" ")[0].clone()
+    if child.is_empty() { return "" }
+    std.sys.Fs.read_link("/proc/$child/cwd") catch { std.sys.IoError { .. } => "" }
+}
+
+fn Keeper.remember(mut k: Keeper, w: World) needs { std.sys.Host } {
+    let me = std.sys.Env.var("HYPRLAND_INSTANCE_SIGNATURE") ?? ""
+    let terminal = read_terminal(small(settings_path())).split(" ")[0].clone()
+    if k.session is .None {
+        // the list of apps and the settings need a moment
+        if w.apps.is_empty() || k.mark == 0 || me.is_empty() { return }
+        let s = std.json.decode<Session>(small(state_file("session.json"))) catch { std.json.Bad { .. } => Session {} }
+        if s.instance != me {
+            let crashed = s.trying
+            s.instance = me
+            s.last = s.apps.clone()
+            let wanted = reopen_json(s.last, w.apps, terminal)
+            s.trying = !crashed && k.set.restoreSession && !wanted.is_empty()
+            save_state("session.json", std.json.encode(s))
+            if s.trying { launch(["sh", "-c", "printf %s \"$$1\" | \"$$0\" restore", script("modes"), wanted]) }
+            else if crashed && k.set.restoreSession { say_as("Session", false, "dialog-information", "The last session stays closed", "The desktop ended right after opening it.") }
+        }
+        k.session = .Some(s)
+        k.look_at = k.ticks + 15
+        return
+    }
+    let .Some(s) = k.session else { return }
+    let now = s.clone()
+    if now.trying && k.ticks >= 60 { now.trying = false }
+    if k.look_at != 0 && k.ticks >= k.look_at && k.ticks >= k.frozen {
+        k.look_at = 0
+        let windows = standing(w.clients, ask("j/monitors") ?? "")
+        let dirs: Vec<str> = []
+        for x in windows { dirs.push(folder_of(x.pid)) }
+        now.apps = worth_keeping(windows, dirs, w.apps, terminal)
+    }
+    if now != s { save_state("session.json", std.json.encode(now)); k.session = .Some(now) }
+}
+
+/// Logging off closes one window after the other, and that is not how it should look next time.
+pub fn Keeper.freeze(mut k: Keeper, w: World) needs { std.sys.Host } {
+    k.look_at = k.ticks
+    k.frozen = 0
+    if k.session is .Some(s) { let calm = s.clone(); calm.trying = false; k.session = .Some(calm) }
+    k.remember(w)
+    k.look_at = 0
+    k.frozen = k.ticks + 120     // it may be called off
+}
+
+// sound
+
+/// The output has changed, or may have.
+pub fn Keeper.heard_sound(mut k: Keeper) needs { std.sys.Process, std.sys.Clock } { stop_worker(std.mem.replace(mut k.output_job, begin_worker(["pactl", "get-default-sink"], ""))) }
+
+/// Keeps scripts/equalizer running in front of the output, if that one has a curve.
+fn Keeper.equalize(mut k: Keeper) needs { std.sys.Host } {
+    if k.ticks == 1 || k.ticks % 60 == 0 { k.heard_sound() }
+    if finished(mut k.output_job) is .Some(text) && !text.trim().is_empty() {
+        let output = text.trim().clone()
+        if output != k.output { k.output = output; k.fails = 0; k.filter_next = 0 }
+    }
+    let curve = curve_for(k.set.equalizer, k.output)
+    let wanted = if curve.is_empty() { "" } else { k.output.clone() }
+    if std.mem.replace(mut k.filter, .None) is .Some(f) {
+        let running = move f
+        let over = running.child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if over is .Some(_) {
+            drop_hand(.Some(move running))
+            // PipeWire was restarted, or something is wrong
+            k.fails += 1
+            k.filter_next = k.ticks + 2
+            if k.fails == 5 { say_as("Sound", false, "audio-card", "The equalizer does not start", "Choosing the output again tries once more.") }
+        } else if running.what != wanted { drop_hand(.Some(move running)) } else {
+            if curve != k.curve { k.curve = curve.clone(); let _ = try running.child.write_all(std.bytes.of_str("$curve\n")) }
+            if std.sys.Clock.now() - running.since > 10 * SECOND { k.fails = 0 }
+            drop_hand(std.mem.replace(mut k.filter, .Some(move running)))
+        }
+    }
+    if k.filter is .None && !wanted.is_empty() && k.fails < 5 && k.ticks >= k.filter_next {
+        k.curve = curve.clone()
+        drop_hand(std.mem.replace(mut k.filter, begin_hand(helper([script("equalizer"), wanted.clone(), curve]), wanted)))
+        if k.filter is .None { k.fails += 1 }
+    }
+}
+
+// clips and films
+
+fn Keeper.sound_words(k: Keeper) -> Vec<str> { ["env", if k.set.recordAudio { "RICE_AUDIO=1" } else { "RICE_AUDIO=0" }, if k.set.recordVoice { "RICE_VOICE=1" } else { "RICE_VOICE=0" }] }
+
+/// Keeps the last seconds of a game in memory. A change of the settings starts it again.
+fn Keeper.clips(mut k: Keeper) needs { std.sys.Host } {
+    let on = k.set.replay == "always" || (k.set.replay == "games" && k.game is .Some(_))
+    let output = if k.game is .Some(name) && !name.is_empty() { name.clone() } else { k.set.primary.clone() }
+    let how = if on && !output.is_empty() { "$output ${k.set.replaySeconds} ${k.set.recordAudio} ${k.set.recordVoice}" } else { "" }
+    if std.mem.replace(mut k.replay, .None) is .Some(h) {
+        let running = move h
+        let said = std.bytes.Bytes.new()
+        let _ = read_now(mut running.child, mut said)
+        let over = running.child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        if over is .Some(_) {
+            if running.what == how { k.replay_over = true }
+            drop_hand(.Some(move running))
+            return
+        }
+        // games often close one window before they open the next
+        if running.what != how && k.ticks >= k.calm { running.signal("INT") }
+        drop_hand(std.mem.replace(mut k.replay, .Some(move running)))
+        return
+    }
+    if how.is_empty() || k.replay_over { return }
+    let words = helper(k.sound_words())
+    words.push(script("replay"))
+    words.push("run")
+    words.push(output)
+    words.push("${k.set.replaySeconds}")
+    drop_hand(std.mem.replace(mut k.replay, begin_hand(words, how)))
+}
+
+/// Saves the last seconds.
+pub fn Keeper.clip(k: Keeper) -> bool needs { std.sys.Process } {
+    if k.replay is .Some(h) { h.signal("USR1") } else {
+        say_as("Clip", false, "media-record", "No clip", if k.set.replay == "off" { "Clips are switched off." } else { "The last seconds are only kept while a game is open." })
+    }
+    true
+}
+
+pub fn Keeper.is_filming(k: Keeper) -> bool { k.film is .Some(_) }
+
+/// Films, or stops doing so.
+pub fn Keeper.record(mut k: Keeper, what: Film) -> bool needs { std.sys.Host } {
+    if k.film is .Some(h) { h.signal("INT"); return true }
+    // ends with the shell, the next one could not stop it; `INT` lets it finish the file
+    let words: Vec<str> = ["setpriv", "--pdeathsig", "INT"]
+    for w in k.sound_words() { words.push(w.clone()) }
+    // a moment for the panel to be gone
+    for x in ["sh", "-c", "sleep 0.35; exec \"$$@\"", "sh"] { words.push(x.clone()) }
+    words.push(script("record"))
+    match what {
+        .Screen => { words.push("screen"); words.push(focused_output() ?? "") }
+        .Area => words.push("area")
+        .Gif => words.push("gif")
+    }
+    k.film_file = ""
+    drop_hand(std.mem.replace(mut k.film, begin_hand(words, if what == .Gif { "gif" } else { "" })))
+    k.film is .Some(_)
+}
+
+fn Keeper.filming(mut k: Keeper) needs { std.sys.Host } {
+    if std.mem.replace(mut k.film, .None) is .Some(h) {
+        let running = move h
+        let said = std.bytes.Bytes.new()
+        let _ = read_now(mut running.child, mut said)
+        for line in take_lines(mut said) { if line.starts_with("recording ") { k.film_file = line[10..line.len()].clone(); k.film_since = k.ticks } }
+        let over = running.child.try_wait() catch { std.sys.IoError { .. } => .Some(std.sys.Exit.Unknown) }
+        let gif = running.what == "gif"
+        if over is .None {
+            // a GIF stops by itself after half a minute
+            if gif && !k.film_file.is_empty() && k.ticks == k.film_since + 30 { running.signal("INT") }
+            drop_hand(std.mem.replace(mut k.film, .Some(move running)))
+        } else {
+            drop_hand(.Some(move running))
+            // no file: nobody chose an area
+            if !k.film_file.is_empty() {
+                if !there(k.film_file) { say_as("Recording", false, "media-record", "The recording failed", "Try it once in a terminal: wf-recorder") }
+                else if gif { stop_worker(std.mem.replace(mut k.gif, begin_worker([script("record"), "togif", k.film_file.clone()], ""))) }
+                else { say_as("Recording", false, "media-record", "Saved", k.film_file) }
+            }
+        }
+    }
+    if finished(mut k.gif) is .Some(text) {
+        let file = text.trim()
+        if file.ends_with(".gif") { say_as("Recording", false, "media-record", "Saved", file.clone()) } else { say_as("Recording", false, "media-record", "The GIF failed", if file.is_empty() { "Try it again." } else { "The video is at $file" }) }
+    }
+}
+
+pub fn Keeper.close(move k: Keeper) needs { std.sys.Process } {
+    let Keeper { tunnel, login, dates_job, fetched, smi, df, sky, output_job, filter, replay, film, gif, updates_job, .. } = move k
+    stop_worker(move tunnel)
+    stop_worker(move login)
+    stop_worker(move dates_job)
+    stop_worker(move fetched)
+    stop_worker(move smi)
+    stop_worker(move df)
+    stop_worker(move sky)
+    stop_worker(move output_job)
+    stop_worker(move gif)
+    stop_worker(move updates_job)
+    drop_hand(move filter)
+    drop_hand(move replay)
+    drop_hand(move film)
+}

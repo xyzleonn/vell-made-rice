@@ -1,0 +1,590 @@
+/// What the quick panel looks like: top right under the bar, the rest of the screen is clear.
+namespace bar
+
+const QUICK_W: f32 = 384.0
+const QUICK_PAD: f32 = SPACE
+const MENU_GAP: f32 = SPACE
+const SLIDER_W: f32 = 264.0
+const KNOB: f32 = 14.0
+
+/// The place where the password goes.
+fn quick_id() -> ui.Id { ui.key("all").child("place").child("panel") }
+pub fn password_id() -> ui.Id { ui.key("all").child("place").child("panel").child("password") }
+
+fn words_style<Msg>(mut v: ui.View<Msg>, color: ui.Color) -> ui.StyleId { v.style(ui.Style { color: .Some(color), font: text_font(), text_align: .Some(.Left) }) }
+fn small_style<Msg>(mut v: ui.View<Msg>, color: ui.Color, right: bool) -> ui.StyleId { v.style(ui.Style { color: .Some(color), font: small_font(), text_align: .Some(if right { .Right } else { .Left }) }) }
+
+/// A part that can be chosen.
+fn plate(q: Quick, t: Target, mut v: ui.View<Tap>) -> ui.StyleId {
+    v.style(soft(q.look, if q.target() is .Some(c) { c == t } else { false }))
+}
+
+/// Quick to leave, and past the mark once before it rests.
+const JUMPY: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.22, bounce: 0.42 }, exit: ui.motion.Spring { duration: 0.22, bounce: 0.42 } }
+
+fn volume_view(q: Quick, mut v: ui.View<Tap>) {
+    let .Some(s) = q.speaker() else { return }
+    let l = q.look
+    // the main one: its key mutes everything
+    level_row(q, "volume", .None, s.percent, s.muted, sound_icon(Sound { percent: s.percent, muted: s.muted }), mut v)
+    // the other outputs: the card grows under the slider
+    let frame = plate(q, .Outputs, mut v)
+    let name = words_style(mut v, l.text)
+    let quiet = words_style(mut v, l.muted)
+    let arrow = l.text
+    v.row("output", ui.Box { h: .Fixed(28.0), align: .Center, gap: SPACE, pad: ui.Insets.xy(INSET, 0.0), style: frame }) { mut v =>
+        v.on_click(.Sources)
+        v.text_box("name", short(s.title, 80), .Fill, .Fixed(20.0), name)
+        draw_icon(mut v, "arrow", if q.sources_open { "chevron-down" } else { "chevron-right" }, ICON, arrow)
+    }
+    let full = q.speakers.len().to_f32() * 28.0
+    let grown = std.num.clamp(v.spring("sources", if q.sources_open { full } else { 0.0 }, ui.motion.POP), 0.0, full + 8.0)
+    if grown > 0.5 {
+        let clip = v.style(ui.Style { clip_children: true })
+        v.col("sources", ui.Box { h: .Fixed(grown), style: clip }) { mut v =>
+            for n in 0u64..q.speakers.len() {
+                let here = q.speakers[n].chosen
+                let row = v.style(soft(l, false))
+                v.row("source${n}", ui.Box { h: .Fixed(28.0), align: .Center, gap: SPACE, pad: ui.Insets.xy(INSET, 0.0), style: row }) { mut v =>
+                    v.on_click(.Source { at: n })
+                    v.text_box("name", short(q.speakers[n].title, 80), .Fill, .Fixed(20.0), if here { name } else { quiet })
+                }
+            }
+        }
+    }
+    // a slider for every app that plays
+    for stream in q.streams {
+        stream_row(q, stream, mut v)
+    }
+}
+
+fn player_key(q: Quick, key: str, glyph: str, tool: Tool, mut v: ui.View<Tap>) {
+    // play is the main one: white, as the button that sends in Vell
+    let main = key == "play"
+    let l = q.look
+    let frame = v.style(ui.Style { radius: 18.0, bg: if main { .Some(l.text) } else { .None }, hover_bg: .Some(if main { l.text } else { l.text.with_alpha(HOVER) }), hover_opacity: if main { .Some(0.88) } else { .None }, pressed_opacity: .Some(0.6), scale: 1.0, animate: true })
+    let sign = if main { l.ink } else { l.text }
+    v.row(key, ui.Box { w: .Fixed(36.0), h: .Fixed(36.0), align: .Center, justify: .Center, style: frame }) { mut v =>
+        v.on_click(.Use { tool: tool })
+        draw_icon(mut v, "glyph", glyph, ICON, sign)
+    }
+}
+
+/// The player by itself: a larger cover, the song, and the keys under it.
+fn player_view(q: Quick, mut v: ui.View<Tap>) {
+    let l = q.look
+    let cover = v.style(ui.Style { bg: .Some(l.text.with_alpha(PICKED)), radius: ROUND, clip_children: true })
+    let strong = sized(mut v, l.text, TEXT_PT + 4.0)
+    let quiet = sized(mut v, l.muted, TEXT_PT + 1.0)
+    let title = if q.media is .Some(m) { short(m.title, 32) } else { "Nothing playing" }
+    let artist = if q.media is .Some(m) { short(m.artist, 36) } else { "" }
+    let playing = if q.media is .Some(m) { m.playing } else { false }
+    v.row("song", ui.Box { h: .Fixed(96.0), align: .Center, gap: INSET }) { mut v =>
+        v.row("cover", ui.Box { w: .Fixed(96.0), h: .Fixed(96.0), align: .Center, justify: .Center, style: cover }) { mut v =>
+            if q.cover.is_none() { draw_icon(mut v, "glyph", "music", 24.0, l.text) } else { v.image("art", ui.Size { w: 96.0, h: 96.0 }, q.cover) }
+        }
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: HALF }) { mut v =>
+            v.text_box("title", title, .Fill, .Fixed(24.0), strong)
+            v.text_box("artist", artist, .Fill, .Fixed(20.0), quiet)
+        }
+    }
+    // the time line: where the song is, and a press or drag takes it elsewhere
+    let now = if q.media is .Some(m) { m.at } else { 0 }
+    let length = if q.media is .Some(m) { m.length } else { 0 }
+    if length > 0 {
+        let wide = QUICK_W - 2.0 * QUICK_PAD - 2.0 * SPACE
+        let done = wide * std.num.clamp((now / 1000).to_f32() / (length / 1000).to_f32(), 0.0, 1.0)
+        let played = v.style(ui.Style { bg: .Some(l.text), radius: PAGE_TRACK / 2.0 })
+        let rest = v.style(ui.Style { bg: .Some(l.text.with_alpha(STRONG)), radius: PAGE_TRACK / 2.0 })
+        let since = small_style(mut v, l.muted, false)
+        let until = small_style(mut v, l.muted, true)
+        v.col("time", ui.Box { h: .Hug, gap: HALF, pad: ui.Insets.xy(SPACE, 0.0) }) { mut v =>
+            v.row("line", ui.Box { w: .Fixed(wide), h: .Fixed(14.0), align: .Center }) { mut v =>
+                v.on_drag() { d => .Some(Tap.Seek { to: (d.x - d.rect.x) / d.rect.w }) }
+                if done >= 1.0 { v.row("played", ui.Box { w: .Fixed(done), h: .Fixed(PAGE_TRACK), style: played }) { mut _v => } }
+                if done < wide - 1.0 { v.row("rest", ui.Box { w: .Fixed(wide - done), h: .Fixed(PAGE_TRACK), style: rest }) { mut _v => } }
+            }
+            v.row("times", ui.Box { w: .Fixed(wide), h: .Fixed(15.0), align: .Center }) { mut v =>
+                v.text_box("since", minutes(now), .Fill, .Fixed(17.0), since)
+                v.text_box("until", minutes(length), .Fixed(48.0), .Fixed(17.0), until)
+            }
+        }
+    }
+    v.row("keys", ui.Box { h: .Fixed(40.0), align: .Center, justify: .Center, gap: INSET }) { mut v =>
+        let lit = q.liked_at > 0 && q.now - q.liked_at < 1500000000
+        extra_key(q, "like", if lit { "heart-full" } else { "heart" }, .Like, lit, mut v)
+        player_key(q, "previous", "skip-back", .Previous, mut v)
+        player_key(q, "play", if playing { "pause" } else { "play" }, .PlayPause, mut v)
+        player_key(q, "next", "skip-forward", .Next, mut v)
+        extra_key(q, "words", "lyrics", .Lyrics, q.lyrics_shown, mut v)
+    }
+}
+
+/// Words in a size of their own.
+fn sized(mut v: ui.View<Tap>, color: ui.Color, pt: f32) -> ui.StyleId { v.style(ui.Style { color: .Some(color), font: ui.Font { size_pt: pt, face: TEXT_FACE, explicit_face: true }, text_align: .Some(.Left) }) }
+
+/// The keys beside the player's own: no plate, they light up.
+fn extra_key(q: Quick, key: str, glyph: str, move tap: Tap, lit: bool, mut v: ui.View<Tap>) {
+    let ink = if lit { q.look.text } else { q.look.muted }
+    let frame = v.style(soft(q.look, false))
+    v.row(key, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: frame }) { mut v =>
+        v.on_click(move tap)
+        draw_icon(mut v, "glyph", glyph, ICON, ink)
+    }
+}
+
+const VERSE_H: f32 = 28.0
+
+/// Five lines of the song. They glide up one at a time, and the one being sung brightens.
+fn lyrics_view(q: Quick, mut v: ui.View<Tap>) {
+    let l = q.look
+    let dim = sized(mut v, l.muted, TEXT_PT + 2.0)
+    let n = q.lyrics.len()
+    if n == 0 {
+        v.row("none", ui.Box { h: .Fixed(VERSE_H), pad: ui.Insets.xy(SPACE, 0.0) }) { mut v =>
+            v.text_box("text", if q.lyrics_there { "No lyrics found" } else { "Looking for the lyrics ..." }, .Fill, .Fixed(22.0), dim)
+        }
+        return
+    }
+    let at = q.sung()
+    let heights: Vec<i64> = []
+    let heads: Vec<bool> = []
+    for _ in 0u64..n {
+        heights.push(ui.tokens.Pt64.from_f32(VERSE_H).raw)
+        heads.push(false)
+    }
+    let height = std.num.min(n, 5).to_f32() * VERSE_H
+    let end = n.to_f32() * VERSE_H - height
+    let target = std.num.clamp((at.to_f32() - 2.0) * VERSE_H, 0.0, end)
+    let list = ui.VList.from(n, 0, heights, heads, height, VERSE_H)
+    let _ = list.scroll_by(v.spring("verse", target, ui.motion.GLIDE))
+    let shown = list.shown()
+    v.list("lyrics", ui.Box { h: .Fixed(height) }, shown) { mut v =>
+        for i in shown.first..shown.end {
+            let lit = std.num.clamp(v.spring("sung${i}", if i == at { 1.0 } else { 0.0 }, ui.motion.GLIDE), 0.0, 1.0)
+            let ink = sized(mut v, l.text.with_alpha(0.32 + 0.68 * lit), TEXT_PT + 2.0)
+            let text = if q.lyrics[i].text.is_empty() { "..." } else { short(q.lyrics[i].text, 42) }
+            v.row("line${i}", ui.Box { h: .Fixed(VERSE_H), align: .Center, pad: ui.Insets.xy(SPACE, 0.0) }) { mut v =>
+                v.text_box("text", text, .Fill, .Fixed(22.0), ink)
+            }
+        }
+    }
+}
+
+fn leave_text(q: Quick, what: Leave) -> str {
+    let armed = if q.armed is .Some(a) { a == what && q.now - q.armed_at <= 4_000_000_000 } else { false }
+    if armed { return "Sure?" }
+    match what {
+        .Lock => "Lock"
+        .Sleep => "Sleep"
+        .Restart => "Restart"
+        .PowerOff => "Power off"
+    }
+}
+
+/// `12.3` of a count of bytes in gigabytes.
+pub fn gigabytes(b: u64) -> str {
+    let tenths = b / 100000000
+    "${tenths / 10}.${tenths % 10}"
+}
+
+// The front page, after Vell: black, grey controls, hairlines, one corner. Color only for what warns.
+
+const PAGE_ROW: f32 = 36.0
+const PAGE_WIDE: f32 = QUICK_W - 2.0 * QUICK_PAD
+const PAGE_TRACK: f32 = 4.0
+const PAGE_KNOB: f32 = 14.0       // the slider's knob
+
+/// Is `t` what the keys have chosen? Only once they have been used.
+fn chosen_here(q: Quick, t: Target) -> bool { q.moved && (if q.target() is .Some(c) { c == t } else { false }) }
+
+/// A row that lights up under the pointer.
+fn page_row(q: Quick, mut v: ui.View<Tap>, here: bool) -> ui.StyleId { v.style(soft(q.look, here)) }
+
+fn hairline(q: Quick, key: str, mut v: ui.View<Tap>) { rule(key, q.look, .Fixed(PAGE_WIDE), mut v) }
+
+fn centred(mut v: ui.View<Tap>, color: ui.Color) -> ui.StyleId { v.style(ui.Style { color: .Some(color), font: small_font(), text_align: .Some(.Center) }) }
+
+fn right(mut v: ui.View<Tap>, color: ui.Color) -> ui.StyleId { v.style(ui.Style { color: .Some(color), font: small_font(), text_align: .Some(.Right) }) }
+
+/// A sign, a name, what it is doing and its switch. With `more`, the words open what is behind it.
+/// The whole row is lit where Enter switches (`here`), only the words where it opens the rest (`inside`).
+fn switch_row(q: Quick, key: str, glyph: str, title: str, state: str, on: bool, here: bool, inside: bool, move tap: Tap, move more: Tap, mut v: ui.View<Tap>) {
+    let l = q.look
+    let name = sized(mut v, l.text, TEXT_PT - 0.5)
+    let less = right(mut v, l.muted)
+    let frame = page_row(q, mut v, here)
+    let part = v.style(ui.Style { radius: SOFT_ROUND, bg: if inside { .Some(l.text.with_alpha(PICKED)) } else { .None } })
+    v.row(key, ui.Box { h: .Fixed(PAGE_ROW), align: .Center, gap: SPACE, pad: ui.Insets.xy(SPACE, 0.0), style: frame }) { mut v =>
+        v.row("words", ui.Box { w: .Fill, h: .Fill, align: .Center, gap: INSET, style: part }) { mut v =>
+            v.on_click(move more)
+            draw_icon(mut v, "sign", glyph, 16.0, if on { l.text } else { l.muted })
+            v.text_box("title", title, .Fill, .Fixed(18.0), name)
+            v.text_box("state", state, .Fixed(120.0), .Fixed(16.0), less)
+        }
+        v.row("switch", ui.Box { w: .Fixed(TOGGLE_W), h: .Fill, align: .Center }) { mut v =>
+            v.on_click(move tap)
+            toggle(l, key, on, mut v)
+        }
+    }
+}
+
+fn switches_view(q: Quick, mut v: ui.View<Tap>) {
+    v.col("switches", ui.Box { h: .Hug }) { mut v =>
+        if q.wifi_on is .Some(on) {
+            let joined = for n in q.networks { if n.active { break short(n.name, 16) } } else { "" }
+            switch_row(q, "wifi", if on { "wifi" } else { "wifi-off" }, "Wi-Fi", joined, on, chosen_here(q, .Wifi), chosen_here(q, .WifiList), .Hit { target: .Wifi }, .Hit { target: .WifiList }, mut v)
+        }
+        if q.bluetooth_on is .Some(on) {
+            let held = for g in q.gadgets { if g.connected { break short(g.name, 16) } } else { "" }
+            switch_row(q, "bluetooth", if on { "bluetooth" } else { "bluetooth-off" }, "Bluetooth", held, on, chosen_here(q, .Bluetooth), chosen_here(q, .BluetoothList), .Hit { target: .Bluetooth }, .Hit { target: .BluetoothList }, mut v)
+        }
+        switch_row(q, "night", "moon", "Night light", "", q.night, chosen_here(q, .Night), false, .Hit { target: .Night }, .Hit { target: .Night }, mut v)
+        if q.tall() {
+            switch_row(q, "quiet", "bell-off", "Do not disturb", "", q.quiet, chosen_here(q, .Quiet), false, .Quiet, .Quiet, mut v)
+            switch_row(q, "awake", "coffee", "Keep awake", "", q.awake, chosen_here(q, .Awake), false, .Awake, .Awake, mut v)
+        }
+    }
+}
+
+/// The volume: a thin line with a round knob, and the outputs under it.
+fn sound_part(q: Quick, mut v: ui.View<Tap>) {
+    let .Some(s) = q.speaker() else { return }
+    let l = q.look
+    let out = right(mut v, l.muted)
+    let name = sized(mut v, l.text, TEXT_PT - 0.5)
+    let number = right(mut v, l.muted)
+    let head_frame = page_row(q, mut v, chosen_here(q, .Outputs))
+    let mute_frame = page_row(q, mut v, chosen_here(q, .Volume))
+    let wide = PAGE_WIDE - 2.0 * SPACE - 28.0 - 40.0 - 2.0 * SPACE
+    let level = std.num.clamp(v.spring("page-level", s.percent.to_f32(), JUMPY), 0.0, 100.0)
+    let filled = (wide - PAGE_KNOB) * level / 100.0
+    let fill = v.style(ui.Style { bg: .Some(if s.muted { l.muted } else { l.text }), radius: PAGE_TRACK / 2.0 })
+    let rest = v.style(ui.Style { bg: .Some(l.text.with_alpha(STRONG)), radius: PAGE_TRACK / 2.0 })
+    let knob = v.style(ui.Style { bg: .Some(if s.muted { l.muted } else { l.text }), radius: PAGE_KNOB / 2.0 })
+    v.col("sound", ui.Box { h: .Hug, gap: HALF }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(28.0), align: .Center, gap: SPACE, pad: ui.Insets.xy(SPACE, 0.0), style: head_frame }) { mut v =>
+            v.on_click(.Sources)
+            v.text_box("title", "Sound", .Fixed(52.0), .Fixed(18.0), name)
+            v.text_box("out", short(s.title, 36), .Fill, .Fixed(16.0), out)
+            draw_icon(mut v, "arrow", if q.sources_open { "chevron-down" } else { "chevron-right" }, 14.0, l.muted)
+        }
+        v.row("line", ui.Box { h: .Fixed(28.0), align: .Center, gap: SPACE, pad: ui.Insets.xy(SPACE, 0.0) }) { mut v =>
+            v.row("mute", ui.Box { w: .Fixed(28.0), h: .Fixed(28.0), align: .Center, justify: .Center, style: mute_frame }) { mut v =>
+                v.on_click(.Hit { target: .Volume })
+                draw_icon(mut v, "sign", sound_icon(Sound { percent: s.percent, muted: s.muted }), 16.0, if s.muted { l.muted } else { l.text })
+            }
+            v.row("slider", ui.Box { w: .Fixed(wide), h: .Fixed(28.0), align: .Center }) { mut v =>
+                v.on_drag() { d => .Some(Tap.Level { to: (d.x - d.rect.x) / d.rect.w }) }
+                if filled > 0.0 { v.row("fill", ui.Box { w: .Fixed(filled), h: .Fixed(PAGE_TRACK), style: fill }) { mut _v => } }
+                v.row("knob", ui.Box { w: .Fixed(PAGE_KNOB), h: .Fixed(PAGE_KNOB), style: knob }) { mut _v => }
+                if filled < wide - PAGE_KNOB { v.row("rest", ui.Box { w: .Fixed(wide - PAGE_KNOB - filled), h: .Fixed(PAGE_TRACK), style: rest }) { mut _v => } }
+            }
+            v.text_box("percent", "${s.percent} %", .Fixed(40.0), .Fixed(16.0), number)
+        }
+        if q.sources_open {
+            v.col("sources", ui.Box { h: .Hug }) { mut v =>
+                for n in 0u64..q.speakers.len() {
+                    let here = q.speakers[n].chosen
+                    let word = sized(mut v, if here { l.text } else { l.muted }, TEXT_PT - 0.5)
+                    let row = page_row(q, mut v, false)
+                    v.row("source${n}", ui.Box { h: .Fixed(28.0), align: .Center, pad: ui.Insets.xy(SPACE, 0.0), style: row }) { mut v =>
+                        v.on_click(.Source { at: n })
+                        v.text_box("name", short(q.speakers[n].title, 44), .Fill, .Fixed(18.0), word)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn flat_key(q: Quick, key: str, glyph: str, tool: Tool, mut v: ui.View<Tap>) {
+    let frame = page_row(q, mut v, false)
+    v.row(key, ui.Box { w: .Fixed(30.0), h: .Fixed(30.0), align: .Center, justify: .Center, style: frame }) { mut v =>
+        v.on_click(.Use { tool: tool })
+        draw_icon(mut v, "glyph", glyph, 18.0, q.look.text)
+    }
+}
+
+/// What plays, with its cover and three keys. Nothing while nothing does.
+fn playing_part(q: Quick, mut v: ui.View<Tap>) {
+    let .Some(m) = q.media.clone() else { return }
+    let l = q.look
+    let name = sized(mut v, l.text, TEXT_PT - 0.5)
+    let less = sized(mut v, l.muted, TEXT_PT - 2.0)
+    let art = v.style(ui.Style { bg: .Some(l.text.with_alpha(HAIR)), radius: 6.0, clip_children: true })
+    hairline(q, "above-playing", mut v)
+    v.row("playing", ui.Box { h: .Fixed(48.0), align: .Center, gap: SPACE, pad: ui.Insets.xy(SPACE, 0.0) }) { mut v =>
+        v.row("cover", ui.Box { w: .Fixed(40.0), h: .Fixed(40.0), align: .Center, justify: .Center, style: art }) { mut v =>
+            if q.cover.is_none() { draw_icon(mut v, "glyph", "music", 18.0, l.muted) } else { v.image("art", ui.Size { w: 40.0, h: 40.0 }, q.cover) }
+        }
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+            v.text_box("title", short(m.title, 24), .Fill, .Fixed(18.0), name)
+            v.text_box("artist", short(m.artist, 28), .Fill, .Fixed(16.0), less)
+        }
+        flat_key(q, "previous", "skip-back", .Previous, mut v)
+        flat_key(q, "play", if m.playing { "pause" } else { "play" }, .PlayPause, mut v)
+        flat_key(q, "next", "skip-forward", .Next, mut v)
+    }
+}
+
+/// One line of the machine: name, a thin bar, the number. With `more`, a click shows which apps it is.
+fn reading(q: Quick, key: str, name: str, note: str, part: f32, more: bool, mut v: ui.View<Tap>) {
+    let l = q.look
+    let words = sized(mut v, l.muted, TEXT_PT - 2.0)
+    let number = right(mut v, l.text)
+    let wide = PAGE_WIDE - 2.0 * SPACE - 56.0 - 104.0 - 2.0 * SPACE
+    let done = wide * std.num.clamp(v.spring("bar-$key", part, ui.motion.GLIDE), 0.0, 1.0)
+    let full = v.style(ui.Style { bg: .Some(if part >= 0.9 { l.error } else { l.text }), radius: 1.5 })
+    let rest = v.style(ui.Style { bg: .Some(l.text.with_alpha(STRONG)), radius: 1.5 })
+    let frame = if more { page_row(q, mut v, false) } else { v.style(ui.Style {}) }
+    v.row(key, ui.Box { h: .Fixed(22.0), align: .Center, gap: SPACE, pad: ui.Insets.xy(SPACE, 0.0), style: frame }) { mut v =>
+        if more { v.on_click(.Use { tool: .Tasks }) }
+        v.text_box("name", name, .Fixed(56.0), .Fixed(16.0), words)
+        v.row("bar", ui.Box { w: .Fixed(wide), h: .Fixed(3.0) }) { mut v =>
+            if done >= 1.0 { v.row("done", ui.Box { w: .Fixed(done), h: .Fixed(3.0), style: full }) { mut _v => } }
+            if done < wide - 1.0 { v.row("rest", ui.Box { w: .Fixed(wide - done), h: .Fixed(3.0), style: rest }) { mut _v => } }
+        }
+        v.text_box("note", note, .Fixed(104.0), .Fixed(16.0), number)
+    }
+}
+
+fn machine_part(q: Quick, mut v: ui.View<Tap>) {
+    let m = q.machine
+    hairline(q, "above-machine", mut v)
+    v.col("machine", ui.Box { h: .Hug }) { mut v =>
+        reading(q, "cpu", "CPU", "${m.cpu} %  ·  ${m.cpu_temp}°", m.cpu.to_f32() / 100.0, true, mut v)
+        reading(q, "gpu", "GPU", "${m.gpu} %  ·  ${m.gpu_temp}°", m.gpu.to_f32() / 100.0, true, mut v)
+        reading(q, "ram", "Memory", "${gigabytes(m.ram_used)} GB", share(m.ram_used, m.ram_total), true, mut v)
+        reading(q, "disk", "Disk", "${m.disk_used / 1000000000} GB", share(m.disk_used, m.disk_total), false, mut v)
+    }
+}
+
+fn action_row(q: Quick, key: str, glyph: str, title: str, hint: str, here: bool, move tap: Tap, mut v: ui.View<Tap>) {
+    let name = sized(mut v, q.look.text, TEXT_PT - 0.5)
+    let less = right(mut v, q.look.muted)
+    let frame = page_row(q, mut v, here)
+    v.row(key, ui.Box { h: .Fixed(32.0), align: .Center, gap: INSET, pad: ui.Insets.xy(SPACE, 0.0), style: frame }) { mut v =>
+        v.on_click(move tap)
+        draw_icon(mut v, "sign", glyph, 16.0, q.look.muted)
+        v.text_box("title", title, .Fill, .Fixed(18.0), name)
+        v.text_box("hint", hint, .Fixed(120.0), .Fixed(16.0), less)
+    }
+}
+
+fn bottom_view(q: Quick, mut v: ui.View<Tap>) {
+    let l = q.look
+    let waiting = if q.updates is .Some(n) { if n == 0 { "Up to date" } else { "$n waiting" } } else { "Checking …" }
+    if q.tall() {
+        hairline(q, "above-actions", mut v)
+        v.col("actions", ui.Box { h: .Hug }) { mut v =>
+            action_row(q, "updates", "update", "Updates", waiting, chosen_here(q, .Update), .Update, mut v)
+            action_row(q, "settings", "settings", "Settings", "", chosen_here(q, .Settings), .Use { tool: .Settings }, mut v)
+        }
+    }
+    hairline(q, "above-session", mut v)
+    v.row("session", ui.Box { h: .Fixed(48.0), gap: HALF }) { mut v =>
+        for (what, glyph) in [(Leave.Lock, "lock"), (Leave.Sleep, "sleep"), (Leave.Restart, "rotate-cw"), (Leave.PowerOff, "power")] {
+            let text = leave_text(q, what)
+            let ink = if text == "Sure?" { l.error } else { l.muted }
+            let label = centred(mut v, ink)
+            let frame = page_row(q, mut v, chosen_here(q, .Session { what: what }))
+            v.col("leave-$glyph", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center, gap: HALF, style: frame }) { mut v =>
+                v.on_click(.Hit { target: .Session { what: what } })
+                draw_icon(mut v, "sign", glyph, 16.0, if text == "Sure?" { l.error } else { l.text })
+                v.text_box("text", text, .Fixed(80.0), .Fixed(15.0), label)
+            }
+        }
+    }
+}
+
+fn main_view(q: Quick, mut v: ui.View<Tap>) {
+    let tall = q.tall()
+    let in1 = rise(mut v, "in1", 1.0, q.begun)
+    let look1 = risen(mut v, in1)
+    v.col("in1", ui.Box { h: .Hug, style: look1 }) { mut v => switches_view(q, mut v) }
+    let in2 = rise(mut v, "in2", in1, q.begun)
+    let look2 = risen(mut v, in2)
+    v.col("in2", ui.Box { h: .Hug, gap: SPACE, style: look2 }) { mut v =>
+        hairline(q, "above-sound", mut v)
+        sound_part(q, mut v)
+        if tall { playing_part(q, mut v) }
+    }
+    let in3 = rise(mut v, "in3", in2, q.begun)
+    let look3 = risen(mut v, in3)
+    v.col("in3", ui.Box { h: .Hug, gap: SPACE, style: look3 }) { mut v =>
+        if tall { machine_part(q, mut v) }
+        bottom_view(q, mut v)
+    }
+}
+
+struct Line { title: str, hint: str, glyph: str, on: bool }
+
+fn strength_glyph(n: Network) -> str {
+    if n.strength >= 67 { "wifi" } else if n.strength >= 34 { "wifi-high" } else { "wifi-low" }
+}
+
+fn line_of(q: Quick, at: u64) -> Line {
+    match q.shown {
+        .Outputs => { let s = q.speakers[at].clone(); Line { title: s.title.clone(), hint: "", glyph: "speaker", on: s.chosen } }
+        .Wifi => {
+            let n = q.networks[at].clone()
+            let working = if q.busy is .Some(b) { b == n.name } else { false }
+            let hint = if working { "Connecting…" } else if n.active { "Connected" } else if n.saved { "Saved" } else if n.lock != .Open { "Secured" } else { "" }
+            Line { title: n.name.clone(), hint: hint, glyph: strength_glyph(n), on: n.active }
+        }
+        _ => {
+            let g = q.gadgets[at].clone()
+            let working = if q.busy is .Some(b) { b == g.name } else { false }
+            Line { title: g.name.clone(), hint: if working { "Working…" } else if g.connected { "Connected" } else { "" }, glyph: if g.connected { "bluetooth-connected" } else { "bluetooth" }, on: g.connected }
+        }
+    }
+}
+
+fn row_line(q: Quick, key: str, line: Line, t: Target, mut v: ui.View<Tap>) {
+    let l = q.look
+    let here = if q.target() is .Some(c) { c == t } else { false }
+    let frame = plate(q, t, mut v)
+    let sign = if here || line.on { l.text } else { l.muted }
+    let words = words_style(mut v, l.text)
+    let less = small_style(mut v, l.muted, true)
+    v.row(key, ui.Box { h: .Fixed(40.0), align: .Center, gap: SPACE, pad: ui.Insets.xy(INSET, 0.0), style: frame }) { mut v =>
+        v.on_click(.Hit { target: t })
+        v.row("sign", ui.Box { w: .Fixed(24.0), h: .Fixed(24.0), align: .Center, justify: .Center }) { mut v => draw_icon(mut v, "glyph", line.glyph, ICON, sign) }
+        v.text_box("title", short(line.title, 80), .Fill, .Fixed(20.0), words)
+        if !line.hint.is_empty() { v.text_box("hint", line.hint, .Fixed(80.0), .Fixed(16.0), less) }
+    }
+}
+
+fn dots(secret: str) -> str {
+    let out = ""
+    let n: u64 = 0
+    for _ in secret.chars() { if n < 32 { out.push("●"); n += 1 } }
+    out
+}
+
+fn list_view(q: Quick, mut v: ui.View<Tap>) {
+    let l = q.look
+    let title = match q.shown { .Outputs => "Sound output", .Wifi => "Wi-Fi", _ => "Bluetooth" }
+    v.row("heading", ui.Box { h: .Fixed(CONTROL), align: .Center, pad: ui.Insets.xy(SPACE, 0.0) }) { mut v => headline(mut v, title, l.text) }
+    let quiet = small_style(mut v, l.muted, false)
+    let count = q.row_count()
+    if count == 0 {
+        let text = match q.shown { .Outputs => "No outputs.", .Wifi => "Looking for networks…", _ => "No paired devices." }
+        v.row("none", ui.Box { h: .Fixed(40.0), align: .Center, pad: ui.Insets.xy(INSET, 0.0) }) { mut v => v.text("text", text, quiet) }
+    }
+    for at in q.top..std.num.min(q.top + q.rows(), count) { row_line(q, "row$at", line_of(q, at), .Row { at: at }, mut v) }
+    if q.shown == .Bluetooth { row_line(q, "pair", Line { title: "Pair a new device", hint: "", glyph: "plus", on: false }, .Pair, mut v) }
+}
+
+pub fn draw_quick(q: Quick, mut v: ui.View<Tap>) {
+    let no = ui.Mods {}
+    v.key(ui.KeyIn.F { n: 24 }, no, .Begin)
+    v.key(.Up, no, .Up)
+    v.key(.Down, no, .Down)
+    v.key(.Tab, no, .Down)
+    v.key(.Tab, ui.Mods { shift: true }, .Up)
+    v.key(.Enter, no, .Enter)
+    v.key(.Escape, no, .Escape)
+    if q.asking is .None {
+        v.key(.Left, no, .Left)
+        v.key(.Right, no, .Right)
+    } else {
+        v.key(.Backspace, no, .Erase)
+        v.key(.Space, no, .Add { text: " " }) // the library keeps it from the text otherwise
+    }
+
+    let l = q.look
+    let open = v.spring("open", if q.begun { 1.0 } else { 0.0 }, ui.motion.POP)
+    let panel = v.style(menu_plate(l, open, if q.left { 0.0 } else if q.at > 0.0 { 0.5 } else { 1.0 }))
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("ground", ui.Box { w: .Fill, h: .Fill }) { mut v => v.on_click(.Close) }
+        v.col("place", ui.Box { w: .Fill, h: .Hug, align: if q.left || q.at > 0.0 { .Start } else { .End }, pad: ui.Insets { left: if !q.left && q.at > 0.0 { under(q.at, QUICK_W, v.width()) } else { EDGE }, top: HEIGHT + INSET - 16.0 * (1.0 - open), right: EDGE, bottom: 0.0, specified: true } }) { mut v =>
+            v.on_click(.Close)
+            v.col("panel", ui.Box { w: .Fixed(QUICK_W), h: .Hug, gap: MENU_GAP, pad: ui.Insets.xy(QUICK_PAD, QUICK_PAD), style: panel }) { mut v =>
+                v.on_click(.Nothing)
+                if q.alone == .Player { player_view(q, mut v); if q.lyrics_shown { lyrics_view(q, mut v) } } else if q.alone == .Volume { volume_view(q, mut v) } else if q.shown == .Main { main_view(q, mut v) } else { list_view(q, mut v) }
+                if q.asking is .Some(name) {
+                    let ask = small_style(mut v, l.muted, false)
+                    let typed = words_style(mut v, l.text)
+                    let box = v.style(ui.Style { bg: .Some(l.text.with_alpha(HOVER)), radius: ROUND, border: .Some(l.text.with_alpha(STRONG)), border_w: LINE })
+                    v.text_box("ask", "Password for ${short(name, 30)}, then Enter", .Fill, .Fixed(16.0), ask)
+                    v.row("password", ui.Box { h: .Fixed(CONTROL), align: .Center, pad: ui.Insets.xy(INSET, 0.0), style: box }) { mut v =>
+                        v.text("dots", dots(q.secret), typed)
+                    }
+                    v.on_input() { move e =>
+                        match e.kind {
+                            .Text { text } => ui.Reply.Send(Tap.Add { text: text.clone() })
+                            _ => .Pass
+                        }
+                    }
+                }
+                if !q.error.is_empty() {
+                    let wrong = small_style(mut v, l.error, false)
+                    v.text_box("error", q.error, .Fill, .Fixed(20.0), wrong)
+                }
+            }
+            v.on_input() { move e =>
+                match e.kind {
+                    .Key { key, repeat } if repeat && key is .Enter => ui.Reply.Take     // held: that must not confirm anything
+                    .Wheel { dy, precise, .. } => ui.Reply.Send(Tap.Wheel { by: if precise { dy } else if dy > 0.0 { 40.0 } else if dy < 0.0 { -40.0 } else { 0.0 } })
+                    _ => .Pass
+                }
+            }
+        }
+    }
+}
+
+impl ui.App<Tap> for Quick {
+    fn draw(s: Quick, mut v: ui.View<Tap>) { draw_quick(s, mut v) }
+    fn on(mut s: Quick, msg: Tap, mut cmds: ui.Cmds<Tap>) {
+        s.press(msg)
+        cmds.focus(if s.asking is .Some(_) { password_id() } else { quick_id() }) // also after a click: typing goes there
+    }
+}
+
+fn stream_row(q: Quick, stream: Stream, mut v: ui.View<Tap>) {
+    let words = words_style(mut v, q.look.text)
+    let id = stream.id
+    v.col("app${id}", ui.Box { h: .Hug, gap: TIGHT }) { mut v =>
+        v.row("words", ui.Box { h: .Fixed(20.0), pad: ui.Insets.xy(INSET, 0.0) }) { mut v => v.text_box("name", short(stream.name, 40), .Fill, .Fixed(20.0), words) }
+        level_row(q, "level", .Some(id), stream.percent, stream.muted, sound_icon(Sound { percent: stream.percent, muted: stream.muted }), mut v)
+    }
+}
+
+/// A speaker key, a slider and the number: the main volume, or with `app` that of one app.
+fn level_row(q: Quick, key: str, app: Option<u64>, percent: u64, muted: bool, glyph: str, mut v: ui.View<Tap>) {
+    let l = q.look
+    let name = if app is .Some(id) { "mute${id}" } else { "mute" }
+    let button = v.style(soft(l, false))
+    let sign = if muted { l.muted } else { l.text }
+    let number = small_style(mut v, l.text, true)
+    let tap: Tap = if app is .Some(id) { .StreamMute { id: id } } else { .Hit { target: .Volume } }
+    v.row(key, ui.Box { h: .Fixed(CONTROL), align: .Center, gap: SPACE }) { mut v =>
+        // the knob jumps after the hand and wobbles in, stretched for as long as it is on its way
+        let level = std.num.clamp(v.spring("${name}-level", percent.to_f32(), JUMPY), 0.0, 100.0)
+        let away = percent.to_f32() - level
+        let stretch = std.num.min(if away < 0.0 { 0.0 - away } else { away } * 0.7, 9.0)
+        let thick = PAGE_TRACK
+        let knob_w = KNOB + stretch
+        let knob_h = KNOB - stretch / 3.0
+        let filled = (SLIDER_W - knob_w) * level / 100.0
+        let knob = v.style(ui.Style { bg: .Some(l.text), radius: knob_h / 2.0 })
+        let fill = v.style(ui.Style { bg: .Some(if muted { l.muted } else { l.primary }), radius: thick / 2.0 })
+        let rest = v.style(ui.Style { bg: .Some(l.text.with_alpha(STRONG)), radius: thick / 2.0 })
+        v.row("key", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: button }) { mut v =>
+            v.on_click(move tap)
+            draw_icon(mut v, "sign", glyph, ICON, sign)
+        }
+        v.row("slider", ui.Box { w: .Fixed(SLIDER_W), h: .Fixed(28.0), align: .Center }) { mut v =>
+            v.on_drag() { d =>
+                let to = (d.x - d.rect.x) / d.rect.w
+                if app is .Some(id) { .Some(Tap.StreamLevel { id: id, to: to }) } else { .Some(Tap.Level { to: to }) }
+            }
+            if filled > 0.0 { v.row("fill", ui.Box { w: .Fixed(filled), h: .Fixed(thick), style: fill }) { mut _v => } }
+            v.row("knob", ui.Box { w: .Fixed(knob_w), h: .Fixed(knob_h), style: knob }) { mut _v => }
+            if filled < SLIDER_W - knob_w { v.row("rest", ui.Box { w: .Fixed(SLIDER_W - knob_w - filled), h: .Fixed(thick), style: rest }) { mut _v => } }
+        }
+        v.text_box("percent", "${percent} %", .Fixed(48.0), .Fixed(20.0), number)
+    }
+}

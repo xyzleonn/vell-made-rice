@@ -1,0 +1,9 @@
+namespace bar
+
+test "show desktop clears every screen and comes back" {
+    let clear = desktop_commands("[{\"name\":\"A\",\"focused\":true,\"activeWorkspace\":{\"id\":2}},{\"name\":\"B\",\"activeWorkspace\":{\"id\":6}}]", "{\"x\":10,\"y\":20}")
+    assert clear.len() == 6 && clear[1].contains("workspace = 1002,") && clear[3].contains("workspace = 1006,")
+    assert clear[5] == "dispatch hl.dsp.cursor.move({ x = 10, y = 20 })"
+    let back = desktop_commands("[{\"name\":\"A\",\"focused\":true,\"activeWorkspace\":{\"id\":1002}},{\"name\":\"B\",\"activeWorkspace\":{\"id\":7}}]", "")
+    assert back.len() == 3 && back[1].contains("workspace = 2,")
+}

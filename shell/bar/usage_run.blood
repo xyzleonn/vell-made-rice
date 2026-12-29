@@ -1,0 +1,87 @@
+/// The window of the usage panel. It reads the limits again every two seconds while it is open.
+namespace bar
+
+pub linear struct UsageRun { open: Option<Sheet<Usage, Use>>, asked: u64, renewer: Option<Worker>, noted: u64 }
+
+const TURN_NS: u64 = 30_000_000
+const SEEN_NS: u64 = 800_000_000         // the button turns at least this long
+const NOTE_NS: u64 = 4_000_000_000
+const PATIENCE_NS: u64 = 60_000_000_000
+
+/// The refresh may have begun after this round's `now` was read.
+fn waited(now: u64, since: u64) -> u64 { if now > since { now - since } else { 0 } }
+
+pub fn UsageRun.new() -> UsageRun { UsageRun { open: .None, asked: 0, renewer: .None, noted: 0 } }
+
+pub fn UsageRun.is_open(r: UsageRun) -> bool { r.open is .Some(_) }
+
+pub fn UsageRun.toggle(mut r: UsageRun, look: Look, at: f32) -> bool needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    if r.is_open() { r.shut(); return true }
+    let app = Usage { limits: .None, look: look, at: at, refresh: true, busy: true }      // what is stored shows at once, newer numbers follow
+    let .Some(sheet) = open_sheet("rice-usage", move app) else { return false }
+    r.open = .Some(sheet)
+    r.asked = 0
+    true
+}
+
+pub fn UsageRun.shut(mut r: UsageRun) needs { ui.WindowHost } {
+    if std.mem.take(mut r.open) is .Some(s) {
+        let gone = s
+        gone.win.close()
+    }
+}
+
+pub fn UsageRun.round(mut r: UsageRun, look: Look) needs { ui.WindowHost, std.sys.Host } {
+    let .Some(open) = std.mem.take(mut r.open) else { return }
+    let s = open
+    if s.app.look != look { s.app.look = look; s.scene.invalidate() }
+    let now = std.sys.Clock.now()
+    if now - r.asked >= 2_000_000_000 {
+        r.asked = now
+        let limits: Option<Vec<Limit>> = .Some(limits_of(limits_file(), seconds_now()))
+        if s.app.limits != limits { s.app.limits = limits.clone(); s.scene.invalidate() }
+    }
+    if s.app.refresh {
+        s.app.refresh = false
+        let script = home(".config/hypr/scripts/ai-usage")
+        // kept until the next one: ending it at once can stop it before it has let go
+        stop_worker(std.mem.replace(mut r.renewer, begin_worker(["setsid", "-f", script, "refresh"], "")))
+    }
+    if s.app.busy {
+        // it has said what went wrong, or nothing, when its output ends
+        let said: Option<str> = .None
+        let since = now
+        if std.mem.replace(mut r.renewer, .None) is .Some(w) {
+            let running = move w
+            since = running.since
+            if !read_now(mut running.child, mut running.got) || waited(now, since) >= PATIENCE_NS {
+                let text = running.got.to_str() catch { Malformed { .. } => "" }
+                said = .Some(if text.contains("\"problem\": \"\"") { "Refreshed" } else { "Failed" })
+            }
+            stop_worker(std.mem.replace(mut r.renewer, .Some(move running)))
+        } else {
+            said = .Some("Failed")
+        }
+        if said is .Some(note) && waited(now, since) >= SEEN_NS {
+            s.app.busy = false
+            s.app.note = note.clone()
+            r.noted = now
+            r.asked = 0
+        }
+        s.app.tick = now / TURN_NS
+        s.scene.invalidate()
+    } else if !s.app.note.is_empty() && now - r.noted >= NOTE_NS {
+        s.app.note = ""
+        s.scene.invalidate()
+    }
+    let alive = s.round(10)
+    let closing = !alive || s.app.closing
+    r.open = .Some(s)
+    if closing { r.shut() }
+}
+
+pub fn UsageRun.close(move r: UsageRun) needs { ui.WindowHost, std.sys.Process } {
+    r.shut()
+    let UsageRun { renewer, .. } = move r
+    stop_worker(move renewer)
+}

@@ -1,0 +1,214 @@
+/// Alt + Tab: all windows with a picture, the one used last first. hyprland.lua says when Tab
+/// is pressed and Alt let go. A quick tap switches without showing anything.
+namespace bar
+
+@derive(Eq)
+pub struct Choice { address: str, title: str, class: str, shot: str, name: str, icon: str }
+
+@derive(std.Json)
+struct RawChoice { address: str, title: str = "", class: str = "", stableId: str = "", focusHistoryID: i64 = -1, mapped: bool = true }
+@derive(std.Json)
+struct RawChosen { address: str = "" }
+
+/// The open windows from `j/clients`, the one used last first.
+pub fn read_choices(clients: str) -> Vec<Choice> {
+    let raw = std.json.decode<Vec<RawChoice>>(clients) catch { std.json.Bad { .. } => return [] }
+    raw.sort_by() { a, b => a.focusHistoryID.cmp(b.focusHistoryID) }
+    let out: Vec<Choice> = []
+    for w in raw {
+        if !w.mapped { continue }
+        out.push(Choice { address: w.address.clone(), title: w.title.clone(), class: w.class.clone(), shot: w.stableId.clone(), name: w.class.clone(), icon: w.class.clone() })
+    }
+    out
+}
+
+/// Where the first Tab lands, `window` being `j/activewindow`. Without a window in front the
+/// one used last is the first choice.
+pub fn first_choice(choices: Vec<Choice>, window: str, back: bool) -> u64 {
+    if choices.len() < 2 { return 0 }
+    if back { return choices.len() - 1 }
+    let front = std.json.decode<RawChosen>(window) catch { std.json.Bad { .. } => RawChosen {} }
+    if front.address == choices[0].address { 1 } else { 0 }
+}
+
+/// One further, round the end.
+pub fn around(index: u64, forward: bool, count: u64) -> u64 {
+    if count == 0 { return 0 }
+    if forward { (index + 1) % count } else { (index + count - 1) % count }
+}
+
+/// Where the chosen window is now that the list is a new one.
+pub fn kept_choice(choices: Vec<Choice>, address: str, index: u64) -> u64 {
+    for i in 0..choices.len() { if choices[i].address == address { return i } }
+    if choices.is_empty() { 0 } else { std.num.min(index, choices.len() - 1) }
+}
+
+@derive(Copy, Eq)
+pub enum Pick {
+    Begin
+    Cancel
+    Take
+    Nothing
+    Step { forward: bool }
+    At { index: u64 }
+}
+
+pub struct Switcher {
+    choices: Vec<Choice>
+    index: u64
+    look: Look
+    pictures: Map<str, ui.ImageId> = Map.new()     // of the windows, as they arrive
+    icons: Map<str, ui.ImageId> = Map.new()
+    cancelled: bool = false
+    taken: bool = false
+}
+
+impl ui.App<Pick> for Switcher {
+    fn draw(s: Switcher, mut v: ui.View<Pick>) { draw_switcher(s, mut v) }
+    fn on(mut s: Switcher, msg: Pick, mut cmds: ui.Cmds<Pick>) {
+        match msg {
+            .Begin => ()
+            .Nothing => ()
+            .Cancel => s.cancelled = true
+            .Take => s.taken = true
+            .Step { forward } => s.index = around(s.index, forward, s.choices.len())
+            .At { index } => { s.index = index; s.taken = true }
+        }
+    }
+}
+
+/// A tap shorter than this shows nothing.
+const TAP: u64 = 130_000_000
+
+pub linear struct SwitcherRun {
+    open: Option<Sheet<Switcher, Pick>>
+    active: bool
+    choices: Vec<Choice>       // until the window is there, then it has them
+    index: u64
+    since: u64
+    asked: u64
+    apps: Vec<App>
+    thumbs: Icons
+    icons: Icons
+    renewed: bool
+}
+
+/// `pictures` and `icon` are this program's own commands.
+pub fn SwitcherRun.new(move pictures: Vec<str>, move icon: Vec<str>) -> SwitcherRun needs { std.sys.Env } {
+    let data = data_dirs()
+    SwitcherRun { open: .None, active: false, choices: [], index: 0, since: 0, asked: 0, apps: [], thumbs: Icons.of_windows(pictures), icons: Icons.new(icon, data), renewed: false }
+}
+
+pub fn SwitcherRun.is_open(r: SwitcherRun) -> bool { r.open is .Some(_) }
+
+pub fn SwitcherRun.is_active(r: SwitcherRun) -> bool { r.active }
+
+fn SwitcherRun.choices_now(r: SwitcherRun) -> Vec<Choice> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let .Some(clients) = ask("j/clients") else { return [] }
+    let out = read_choices(clients)
+    for c in mut out {
+        c.name = app_name(r.apps, c.class)
+        let low = std.text.lower(c.class)
+        for a in r.apps { if std.text.lower(a.class) == low || std.text.lower(a.id) == low { c.icon = a.icon.clone(); break } }
+    }
+    out
+}
+
+/// Tab: the first one reads the windows, each further one goes on. False if there are none.
+pub fn SwitcherRun.step(mut r: SwitcherRun, forward: bool) -> bool needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    if std.mem.take(mut r.open) is .Some(there) {
+        let s = there
+        s.app.index = around(s.app.index, forward, s.app.choices.len())
+        s.scene.invalidate()
+        r.open = .Some(s)
+        return true
+    }
+    if r.active { r.index = around(r.index, forward, r.choices.len()); return true }
+    r.choices = r.choices_now()
+    if r.choices.is_empty() { return false }
+    let front = ask("j/activewindow") ?? "{}"
+    r.index = first_choice(r.choices, front, !forward)
+    r.active = true
+    r.since = std.sys.Clock.now()
+    true
+}
+
+/// Alt let go: the chosen window comes to the front. Nothing happens if Tab was not pressed.
+pub fn SwitcherRun.take(mut r: SwitcherRun) needs { ui.WindowHost, std.sys.Host } {
+    if !r.active { return }
+    let choices = r.choices.clone()
+    let index = r.index
+    if std.mem.take(mut r.open) is .Some(there) {
+        let s = there
+        choices = s.app.choices.clone()
+        index = s.app.index
+        r.open = .Some(s)
+    }
+    r.cancel()
+    if index >= choices.len() { return }
+    let c = window_command(choices[index].address.clone())
+    if !c.is_empty() { let _ = ask(c) }
+}
+
+pub fn SwitcherRun.cancel(mut r: SwitcherRun) needs { ui.WindowHost, std.sys.Process } {
+    r.active = false
+    if std.mem.take(mut r.open) is .Some(s) {
+        let gone = s
+        gone.win.close()
+        r.thumbs.forget_window()      // the pixels stay, so that the next time starts with a picture
+        r.icons.forget_window()
+    }
+}
+
+pub fn SwitcherRun.round(mut r: SwitcherRun, look: Look) needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    if !r.active { return }
+    let now = std.sys.Clock.now()
+    if r.open is .None {
+        if now - r.since < TAP { return }
+        let app = Switcher { choices: r.choices.clone(), index: r.index, look: look }
+        let .Some(sheet) = open_sheet("rice-switcher", move app) else { r.active = false; return }
+        r.open = .Some(sheet)
+        r.asked = now
+        r.renewed = false
+    }
+    let .Some(open) = std.mem.take(mut r.open) else { return }
+    let s = open
+    if s.app.look != look { s.app.look = look; s.scene.invalidate() }
+    if now - r.asked >= 500_000_000 {
+        r.asked = now
+        let choices = r.choices_now()
+        if s.app.choices != choices {
+            let address = if s.app.index < s.app.choices.len() { s.app.choices[s.app.index].address.clone() } else { "" }
+            s.app.index = kept_choice(choices, address, s.app.index)
+            s.app.choices = choices
+            s.scene.invalidate()
+        }
+    }
+    for c in s.app.choices { r.thumbs.want(c.shot); r.icons.want(c.icon) }
+    let fresh = r.thumbs.collect(mut s.win)
+    if !r.renewed {
+        // the last pictures are up: now the new ones
+        r.renewed = true
+        for c in s.app.choices { r.thumbs.renew(c.shot) }
+    }
+    if fresh {
+        for c in s.app.choices { s.app.pictures.insert(c.shot.clone(), r.thumbs.get(c.shot)) }
+        s.scene.invalidate()
+    }
+    if r.icons.collect(mut s.win) {
+        for c in s.app.choices { s.app.icons.insert(c.icon.clone(), r.icons.get(c.icon)) }
+        s.scene.invalidate()
+    }
+    let alive = s.round(10)
+    let taken = s.app.taken
+    let cancelled = s.app.cancelled || s.app.choices.is_empty()
+    r.open = .Some(s)
+    if taken { r.take() } else if cancelled || !alive { r.cancel() }
+}
+
+pub fn SwitcherRun.close(move r: SwitcherRun) needs { ui.WindowHost, std.sys.Process } {
+    r.cancel()
+    let SwitcherRun { thumbs, icons, .. } = move r
+    thumbs.close()
+    icons.close()
+}

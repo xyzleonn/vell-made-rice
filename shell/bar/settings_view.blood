@@ -1,0 +1,662 @@
+/// How the settings window looks: a sidebar with the pages, and the chosen page beside it.
+namespace bar
+
+const SET_W: f32 = 920.0
+const SET_H: f32 = 620.0
+const SIDE_W: f32 = 190.0
+const PAGE_W: f32 = SET_W - SIDE_W - 1.0 - 4.0 * SPACE - 2.0 * INSET      // less the line, the edges and the gaps
+const SHOT_WIDE: f32 = (PAGE_W - 2.0 * INSET) / 3.0
+const SHOT_TALL: f32 = SHOT_WIDE * 9.0 / 16.0
+
+fn page_name(p: Page) -> str {
+    match p {
+        .Wallpaper => "Wallpaper"
+        .Displays => "Displays"
+        .Look => "Appearance"
+        .Input => "Keyboard & mouse"
+        .Power => "Lock & power"
+        .Apps => "Apps"
+        .Shortcuts => "Shortcuts"
+        .Sound => "Sound"
+        .Graphics => "Graphics"
+        .System => "System"
+    }
+}
+
+fn page_icon(p: Page) -> str {
+    match p {
+        .Wallpaper => "image"
+        .Displays => "monitor"
+        .Look => "palette"
+        .Input => "keyboard"
+        .Power => "lock"
+        .Apps => "app-window"
+        .Shortcuts => "command"
+        .Sound => "volume-2"
+        .Graphics => "gpu"
+        .System => "settings"
+    }
+}
+
+/// A word that can be pressed, inside a well; the chosen one is raised.
+fn segment(s: Setup, key: str, label: str, here: bool, wide: f32, msg: Do, mut v: ui.View<Do>) {
+    let l = s.look
+    let plate = v.style(ui.Style { bg: .Some(l.text.with_alpha(if here { PICKED } else { 0.0 })), radius: INNER_ROUND, hover_bg: .Some(l.text.with_alpha(if here { PICKED } else { HOVER })), pressed_opacity: .Some(0.6), animate: true })
+    let words = v.style(ui.Style { color: .Some(if here { l.text } else { l.muted }), font: small_font(), text_align: .Some(.Center) })
+    v.row(key, ui.Box { w: .Fixed(wide), h: .Fixed(CONTROL - SPACE), align: .Center, justify: .Center, style: plate }) { mut v =>
+        v.on_click(msg)
+        v.text_box("label", label, .Fill, .Fixed(16.0), words)
+    }
+}
+
+/// Choices that belong together.
+fn group(s: Setup, key: str, mut v: ui.View<Do>, body: |mut ui.View<Do>| -> ()) {
+    let frame = well(s, mut v)
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(CONTROL), align: .Center, gap: TIGHT, pad: ui.Insets.xy(HALF, HALF), style: frame }) { mut v => body(mut v) }
+}
+
+/// A button on its own: the same well around one word.
+fn choice(s: Setup, key: str, label: str, here: bool, wide: f32, msg: Do, mut v: ui.View<Do>) {
+    group(s, key, mut v) { mut v => segment(s, "one", label.clone(), here, wide - SPACE, msg, mut v) }
+}
+
+/// A named card: its rows are told apart by hairlines.
+fn section(s: Setup, key: str, title: str, mut v: ui.View<Do>, body: |mut ui.View<Do>| -> ()) {
+    let card = card_style(s, mut v)
+    v.col(key, ui.Box { h: .Hug, gap: HALF, pad: ui.Insets { left: 0.0, top: HALF, right: 0.0, bottom: HALF, specified: true } }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(HALF, 0.0) }) { mut v => heading(s, "name", title.clone(), mut v) }
+        v.col("card", ui.Box { h: .Hug, style: card }) { mut v => body(mut v) }
+    }
+}
+
+fn hair(s: Setup, key: str, mut v: ui.View<Do>) { rule(key, s.look, .Fill, mut v) }
+
+fn card_style(s: Setup, mut v: ui.View<Do>) -> ui.StyleId { v.style(ui.Style { bg: .Some(s.look.text.with_alpha(0.005)), radius: ROUND, border: .Some(s.look.text.with_alpha(HAIR)), border_w: LINE }) }
+
+fn heading(s: Setup, key: str, text: str, mut v: ui.View<Do>) {
+    let quiet = small_style(mut v, s.look.muted, false)
+    v.text_box(key, text, .Fill, .Fixed(18.0), quiet)
+}
+
+fn wallpaper_page(s: Setup, mut v: ui.View<Do>) {
+    v.row("target", ui.Box { h: .Fixed(CONTROL), gap: SPACE, align: .Center }) { mut v =>
+        group(s, "screens", mut v) { mut v =>
+            segment(s, "t0", "All monitors", s.target == 0, 108.0, .Target { at: 0 }, mut v)
+            for i in 0..s.screens.len() { segment(s, "t${i + 1}", s.screens[i].name.clone(), s.target == i + 1, SEGMENT_W, .Target { at: i + 1 }, mut v) }
+        }
+        v.spacer("gap", .Fill, .Fixed(1.0))
+        choice(s, "random", "Random", false, 92.0, .Random, mut v)
+    }
+    if s.walls.is_empty() { heading(s, "none", "No pictures in ~/Pictures/Wallpapers.", mut v) }
+    v.scroll("walls", ui.Box { w: .Fill, h: .Fill, gap: INSET }) { mut v =>
+        for row in 0..(s.walls.len() + 2) / 3 {
+            v.row("r$row", ui.Box { h: .Fixed(SHOT_TALL), gap: INSET }) { mut v =>
+                for i in row * 3..std.num.min(row * 3 + 3, s.walls.len()) {
+                    let path = s.walls[i].clone()
+                    let used = if s.target == 0 { s.used.contains(path) } else if s.target - 1 < s.used.len() { s.used[s.target - 1] == path } else { false }
+                    let picture = s.pictures.lookup(path) ?? ui.ImageId.none()
+                    let frame = v.style(ui.Style { radius: ROUND, border: .Some(s.look.text.with_alpha(if used { 0.9 } else { HAIR })), border_w: LINE, bg: .Some(s.look.text.with_alpha(0.014)), opacity: if used { 1.0 } else { 0.82 }, hover_opacity: .Some(1.0), pressed_opacity: .Some(0.6) })
+                    v.col("w$i", ui.Box { w: .Fixed(SHOT_WIDE), h: .Fixed(SHOT_TALL), align: .Center, justify: .Center, style: frame }) { mut v =>
+                        v.on_click(.Wall { at: i })
+                        if !picture.is_none() { v.image("pic", ui.Size { w: SHOT_WIDE - 8.0, h: SHOT_TALL - 8.0 }, picture) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn setting_line(s: Setup, key: str, name: str, mut v: ui.View<Do>, body: |mut ui.View<Do>| -> ()) {
+    let quiet = small_style(mut v, s.look.muted, false)
+    v.row(key, ui.Box { h: .Fixed(CONTROL), gap: SPACE, align: .Center }) { mut v =>
+        v.text_box("name", name, .Fixed(88.0), .Fixed(18.0), quiet)
+        body(mut v)
+    }
+}
+
+const TURNS: [u64; 4] = [0, 1, 3, 2]
+
+fn turn_name(t: u64) -> str {
+    match t {
+        0 => "Landscape"
+        1 => "Portrait"
+        3 => "Portrait 2"
+        _ => "Upside down"
+    }
+}
+
+const NAV: f32 = CONTROL + HALF
+const SETTING_ROW: f32 = ROW + SPACE      // a title with its line under it
+const INNER_ROUND: f32 = ROUND - HALF     // concentric inside a well
+const SEGMENT_W: f32 = 76.0
+const VALUE_W: f32 = 72.0
+
+fn switch_key(s: Setup, key: str, on: bool, msg: Do, mut v: ui.View<Do>) {
+    v.row(key, ui.Box { w: .Fixed(TOGGLE_W), h: .Fixed(TOGGLE_H) }) { mut v =>
+        v.on_click(msg)
+        toggle(s.look, key, on, mut v)
+    }
+}
+
+fn hint_of(key: str) -> str {
+    match key {
+        "rounding" => "How soft the corners of a window are"
+        "gaps" => "Room between windows and to the screen edge"
+        "border" => "Line around every window"
+        "dimInactive" => "Darkens what you are not working in"
+        "windowShadow" => "Depth under each window"
+        "opacity" => "How much shines through terminals and panels"
+        "blur" => "Frosts whatever lies behind the glass"
+        "animations" => "Windows and workspaces move instead of jumping"
+        "animSpeed" => "Higher is quicker"
+        "layout" => "Letters your keyboard types"
+        "repeatDelay" => "Before a held key starts to repeat"
+        "repeatRate" => "How fast it repeats"
+        "sensitivity" => "How far the pointer travels"
+        "flatMouse" => "The pointer follows your hand one to one"
+        "cursorSize" => "Size of the pointer"
+        "lockAfter" => "Asks for your password again"
+        "screenOffAfter" => "The picture goes dark, work goes on"
+        "suspendAfter" => "Saves power, programs stay open"
+        "lockAvatar" => "Your face above the password"
+        "clock24" => "14:00 instead of 2:00"
+        "nightTemp" => "Lower is warmer"
+        "restoreSession" => "The apps you had, after logging in"
+        "vpnAuto" => "The tunnel is up before you need it"
+        "gameMode" => "Effects off while a game is in front"
+        "warnDisk" => "Says when a disk is nearly full"
+        "warnHeat" => "Says when the processor or graphics run hot"
+        "terminal" => "Opens with Super + Enter"
+        "browser" => "Links from other apps open here"
+        "files" => "Folders from other apps open here"
+        _ => ""
+    }
+}
+
+fn page_about(p: Page) -> str {
+    match p {
+        .Wallpaper => "What lies behind everything"
+        .Displays => "Size, speed and order of your screens"
+        .Look => "Shape, glass and motion of your windows"
+        .Input => "How your hands reach the desktop"
+        .Power => "What happens when you walk away"
+        .Apps => "Which program does which job"
+        .Shortcuts => "Every key and what it does"
+        .Sound => "Where sound comes from and goes to"
+        .Graphics => "How hard the graphics card may work"
+        .System => "Behaviour, warnings and this computer"
+    }
+}
+
+/// The frame of a small control: dark, with a hairline.
+fn well(s: Setup, mut v: ui.View<Do>) -> ui.StyleId { v.style(ui.Style { bg: .Some(s.look.text.with_alpha(0.004)), radius: ROUND, border: .Some(s.look.text.with_alpha(HAIR)), border_w: LINE }) }
+
+fn segments(s: Setup, at: u64, o: Opt, here: Option<u64>, mut v: ui.View<Do>) {
+    group(s, "seg", mut v) { mut v =>
+        for i in 0..o.values.len() { segment(s, "s$i", o.labels[i].clone(), here == .Some(i), SEGMENT_W, .Set { at: at, to: i }, mut v) }
+    }
+}
+
+fn step_key(s: Setup, key: str, sign: str, live: bool, msg: Do, mut v: ui.View<Do>) {
+    let l = s.look
+    let plate = v.style(ui.Style { radius: INNER_ROUND, hover_bg: .Some(l.text.with_alpha(if live { HOVER } else { 0.0 })), pressed_opacity: .Some(0.5), animate: true })
+    v.row(key, ui.Box { w: .Fixed(CONTROL - HALF), h: .Fixed(CONTROL - SPACE), align: .Center, justify: .Center, style: plate }) { mut v =>
+        v.on_click(msg)
+        draw_icon(mut v, "sign", sign, 13.0, if live { l.text } else { l.text.with_alpha(0.08) })
+    }
+}
+
+/// Less, the value, more: one control.
+fn stepper(s: Setup, at: u64, o: Opt, now: str, here: Option<u64>, mut v: ui.View<Do>) {
+    let l = s.look
+    let i = near(o, now)
+    let last = o.values.len() - 1
+    let frame = well(s, mut v)
+    let word = v.style(ui.Style { color: .Some(l.text), font: small_font(), text_align: .Some(.Center) })
+    v.row("step", ui.Box { w: .Hug, h: .Fixed(CONTROL), align: .Center, pad: ui.Insets.xy(HALF, HALF), style: frame }) { mut v =>
+        step_key(s, "less", "chevron-left", i > 0, .Set { at: at, to: if i > 0 { i - 1 } else { 0 } }, mut v)
+        v.text_box("value", if here is .Some(c) { o.labels[c].clone() } else { now.clone() }, .Fixed(VALUE_W), .Fixed(16.0), word)
+        step_key(s, "more", "chevron-right", i < last, .Set { at: at, to: std.num.min(i + 1, last) }, mut v)
+    }
+}
+
+/// One setting: its name with what it does, and its control.
+fn option_row(s: Setup, at: u64, mut v: ui.View<Do>) {
+    let l = s.look
+    let o = s.opts[at].clone()
+    let now = if at < s.now.len() { s.now[at].clone() } else { "" }
+    let words = words_style(mut v, l.text)
+    let hint = small_style(mut v, l.muted, false)
+    let here = chosen_value(o, now)
+    v.row("o$at", ui.Box { h: .Fixed(SETTING_ROW), align: .Center, gap: INSET, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: TIGHT }) { mut v =>
+            v.text_box("title", o.title.clone(), .Fill, .Fixed(18.0), words)
+            v.text_box("hint", hint_of(o.key), .Fill, .Fixed(15.0), hint)
+        }
+        if o.values == ["false", "true"] {
+            let on = here == .Some(1)
+            switch_key(s, o.key.clone(), on, .Set { at: at, to: if on { 0 } else { 1 } }, mut v)
+        } else if o.values.len() <= 4 {
+            segments(s, at, o, here, mut v)
+        } else {
+            stepper(s, at, o, now, here, mut v)
+        }
+    }
+}
+
+fn number_of(s: Setup, key: str, otherwise: f32) -> f32 {
+    for at in 0..std.num.min(s.opts.len(), s.now.len()) {
+        if s.opts[at].key == key {
+            let n = std.num.parse_f64(s.now[at]) catch { std.Malformed { .. } => return otherwise }
+            return n.to_f32()
+        }
+    }
+    otherwise
+}
+
+const PREVIEW_W: f32 = 448.0
+const PREVIEW_H: f32 = PREVIEW_W * 9.0 / 16.0
+const CODE_LINE: f32 = 16.0
+
+/// One coloured piece of a line: what it says and its tone.
+/// 0 plain, 1 quiet, 2 keyword, 3 call, 4 done.
+struct Piece { text: str, tone: u64 }
+
+fn p(text: str, tone: u64) -> Piece { Piece { text: text.clone(), tone: tone } }
+
+fn source() -> Vec<Vec<Piece>> {
+    [
+        [p("pub fn ", 2), p("main", 3), p("() -> u8 {", 0)]
+        [p("    let ", 2), p("shell = ", 0), p("Shell.new", 3), p("()", 0)]
+        [p("    for ", 2), p("frame ", 0), p("in ", 2), p("shell {", 0)]
+        [p("        frame.", 0), p("draw", 3), p("()", 0)]
+        [p("    }", 0)]
+        [p("    0", 4)]
+        [p("}", 0)]
+    ]
+}
+
+/// Window styling as chosen below: corners, border, glass, and dimming for the others.
+fn mini_window(s: Setup, key: str, b: ui.Box, active: bool, mut v: ui.View<Do>, body: |mut ui.View<Do>| -> ()) {
+    let l = s.look
+    let round = std.num.max(v.spring("$key-round", number_of(s, "rounding", 10.0), ui.motion.SWIFT), 0.0)
+    let line = number_of(s, "border", 1.0)
+    let glass = std.num.clamp(number_of(s, "opacity", 65.0) / 100.0, 0.25, 1.0)
+    let dim = if active { 0.0 } else { number_of(s, "dimInactive", 0.0) / 100.0 }
+    let edge = l.text.with_alpha(if line <= 0.0 { 0.0 } else if active { 0.45 } else { 0.035 })
+    let frame = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, std.num.min(glass + dim, 1.0))), radius: round, border: .Some(edge), border_w: line })
+    v.col(key, ui.Box { w: b.w, h: b.h, gap: TIGHT, pad: ui.Insets.xy(INSET, SPACE), style: frame }) { mut v => body(mut v) }
+}
+
+/// A line of pieces, as far as `left` characters reach; the cursor stands where the typing is.
+fn code_line(s: Setup, key: str, number: str, pieces: Vec<Piece>, left: u64, cursor: bool, mut v: ui.View<Do>) {
+    let l = s.look
+    let quiet = small_style(mut v, l.muted.with_alpha(0.5), false)
+    let tones = [
+        small_style(mut v, l.text, false), small_style(mut v, l.muted, false)
+        small_style(mut v, ui.Color.from_rgb(0xff6b6b, 1.0), false), small_style(mut v, ui.Color.from_rgb(0x7aa2f7, 1.0), false)
+        small_style(mut v, ui.Color.from_rgb(0x8fd18a, 1.0), false)
+    ]
+    let block = v.style(ui.Style { bg: .Some(l.text) })
+    let room = left
+    v.row(key, ui.Box { h: .Fixed(CODE_LINE), align: .Center, gap: 0.0 }) { mut v =>
+        if !number.is_empty() { v.text_box("n", number.clone(), .Fixed(16.0), .Fixed(CODE_LINE), quiet) }
+        for i in 0..pieces.len() {
+            if room == 0 { break }
+            let piece = pieces[i].clone()
+            let take = std.num.min(room, piece.text.len())
+            room -= take
+            let shown = "${piece.text[0..take]}"
+            v.text_box("p$i", shown, .Hug, .Fixed(CODE_LINE), tones[piece.tone])
+        }
+        if cursor { v.row("cursor", ui.Box { w: .Fixed(TIGHT), h: .Fixed(INSET), style: block }) { mut _v => } }
+    }
+}
+
+fn length_of(pieces: Vec<Piece>) -> u64 {
+    let n: u64 = 0
+    for i in 0..pieces.len() { n += pieces[i].text.len() }
+    n
+}
+
+fn editor(s: Setup, mut v: ui.View<Do>) {
+    let lines = source()
+    let total: u64 = 0
+    for i in 0..lines.len() { total += length_of(lines[i].clone()) }
+    // typed two letters a step, then left standing for a while
+    let typed = (s.tick * 2) % (total + 80)
+    let blink = (s.tick / 5) % 2 == 0
+    let head = small_style(mut v, s.look.muted, false)
+    v.text_box("name", "main.blood", .Fill, .Fixed(CODE_LINE), head)
+    let before: u64 = 0
+    for i in 0..lines.len() {
+        let pieces = lines[i].clone()
+        let long = length_of(pieces)
+        let left = if typed > before { std.num.min(typed - before, long) } else { 0 }
+        let here = typed > before && typed <= before + long
+        let resting = typed > total && i == lines.len() - 1
+        code_line(s, "c$i", "${i + 1}", pieces, left, (here || resting) && blink, mut v)
+        before += long
+    }
+}
+
+fn terminal(s: Setup, mut v: ui.View<Do>) {
+    let step = s.tick % 64
+    let command = "blood test bar"
+    let typed = std.num.min(step, command.len())
+    let prompt: Vec<Piece> = [p("$ ", 4), p("${command[0..typed]}", 0)]
+    code_line(s, "run", "", prompt.clone(), length_of(prompt), step < 22 && (s.tick / 5) % 2 == 0, mut v)
+    let after: Vec<Vec<Piece>> = [
+        [p("running ", 1), p("140", 0), p(" tests", 1)]
+        [p("passed=140", 4), p("  failed=0", 1)]
+    ]
+    for i in 0..after.len() {
+        if step >= 22 + i * 12 { code_line(s, "out$i", "", after[i].clone(), length_of(after[i].clone()), false, mut v) }
+    }
+}
+
+fn player(s: Setup, mut v: ui.View<Do>) {
+    let l = s.look
+    let title = small_style(mut v, l.text, false)
+    let track = v.style(ui.Style { bg: .Some(l.text.with_alpha(0.03)), radius: 1.0 })
+    let done = v.style(ui.Style { bg: .Some(l.text), radius: 1.0 })
+    let wave = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x7aa2f7, 1.0)), radius: 2.0 })
+    v.text_box("song", "Night Drive", .Fill, .Fixed(CODE_LINE), title)
+    v.row("wave", ui.Box { h: .Fill, gap: HALF, align: .End }) { mut v =>
+        for i in 0..18u64 {
+            let beat = (i * 7 + s.tick * (1 + i % 3)) % 16
+            let high = 4.0 + (if beat < 8 { beat } else { 15 - beat }).to_f32() * 3.0
+            v.row("b$i", ui.Box { w: .Fixed(HALF), h: .Fixed(high), style: wave }) { mut _v => }
+        }
+    }
+    let way = ((s.tick % 400).to_f32() / 400.0) * 140.0
+    v.row("time", ui.Box { h: .Fixed(TIGHT), style: track }) { mut v =>
+        v.row("at", ui.Box { w: .Fixed(std.num.max(way, 1.0)), h: .Fixed(TIGHT), style: done }) { mut _v => }
+    }
+}
+
+fn preview_bar(s: Setup, mut v: ui.View<Do>) {
+    let l = s.look
+    let bar = v.style(ui.Style { bg: .Some(ui.Color.from_rgb(0x000000, 0.9)), radius: HALF })
+    let here = v.style(ui.Style { bg: .Some(l.text), radius: 3.0 })
+    let away = v.style(ui.Style { bg: .Some(l.muted.with_alpha(0.5)), radius: 3.0 })
+    let clock = small_style(mut v, l.text, false)
+    v.row("bar", ui.Box { h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(SPACE, 0.0), style: bar }) { mut v =>
+        v.row("spaces", ui.Box { w: .Fill, h: .Hug, gap: HALF, align: .Center }) { mut v =>
+            for i in 0..4u64 {
+                let on = i == 0
+                v.row("w$i", ui.Box { w: .Fixed(if on { INSET + HALF } else { 6.0 }), h: .Fixed(6.0), style: if on { here } else { away } }) { mut _v => }
+            }
+        }
+        v.text_box("clock", "14:00", .Fixed(40.0), .Fixed(CODE_LINE), clock)
+        v.row("right", ui.Box { w: .Fill, h: .Hug, gap: SPACE, align: .Center, justify: .End }) { mut v =>
+            for name in ["volume-2", "gauge", "bell"] { draw_icon(mut v, name, name, INSET, l.text) }
+        }
+    }
+}
+
+/// The desktop in small: the wallpaper, the bar and three windows at work,
+/// drawn with the corners, gaps, border, glass and dimming chosen below.
+fn desktop_preview(s: Setup, mut v: ui.View<Do>) {
+    let gap = std.num.max(v.spring("pre-gap", number_of(s, "gaps", 5.0), ui.motion.SWIFT), 0.0)
+    let wall = if s.used.is_empty() { ui.ImageId.none() } else { s.pictures.lookup(s.used[0]) ?? ui.ImageId.none() }
+    let ground = v.style(ui.Style { bg: .Some(s.look.text.with_alpha(0.008)), radius: ROUND })
+    v.row("desk", ui.Box { h: .Fixed(PREVIEW_H), justify: .Center }) { mut v =>
+        v.stack("screen", ui.Box { w: .Fixed(PREVIEW_W), h: .Fixed(PREVIEW_H), style: ground }) { mut v =>
+            if !wall.is_none() { v.image("wall", ui.Size { w: PREVIEW_W, h: PREVIEW_H }, wall) }
+            v.col("on", ui.Box { w: .Fixed(PREVIEW_W), h: .Fixed(PREVIEW_H), gap: gap, pad: ui.Insets.xy(gap, gap) }) { mut v =>
+                preview_bar(s, mut v)
+                v.row("windows", ui.Box { w: .Fill, h: .Fill, gap: gap }) { mut v =>
+                    mini_window(s, "editor", ui.Box { w: .Fixed(PREVIEW_W * 0.55), h: .Fill }, true, mut v) { mut v => editor(s, mut v) }
+                    v.col("side", ui.Box { w: .Fill, h: .Fill, gap: gap }) { mut v =>
+                        mini_window(s, "term", ui.Box { w: .Fill, h: .Fill }, false, mut v) { mut v => terminal(s, mut v) }
+                        mini_window(s, "music", ui.Box { w: .Fill, h: .Fixed(84.0) }, false, mut v) { mut v => player(s, mut v) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// The settings of this page, each section in its own card.
+fn options_of(s: Setup, mut v: ui.View<Do>) {
+    let names: Vec<str> = []
+    for o in s.opts { if o.page == s.page && !names.contains(o.section) { names.push(o.section.clone()) } }
+    for n in 0..names.len() {
+        let name = names[n].clone()
+        section(s, "sec$n", name.clone(), mut v) { mut v =>
+            let first = true
+            for at in 0..s.opts.len() {
+                if s.opts[at].page != s.page || s.opts[at].section != name { continue }
+                if !first { hair(s, "line$at", mut v) }
+                first = false
+                option_row(s, at, mut v)
+            }
+        }
+    }
+}
+
+const WIDGET_MODES: [WidgetLayout; 5] = [.Auto, .Off, .Bento, .Editorial, .Portrait]
+
+fn widgets_section(s: Setup, mut v: ui.View<Do>) {
+    if s.screens.is_empty() { return }
+    let strong = words_style(mut v, s.look.text)
+    let quiet = small_style(mut v, s.look.muted, false)
+    section(s, "sec_widgets", "Desktop widgets", mut v) { mut v =>
+        for m in 0..s.screens.len() {
+            if m > 0 { hair(s, "wline$m", mut v) }
+            let cur: WidgetLayout = if m < s.widgets.len() { s.widgets[m] } else { .Auto }
+            v.row("wmon$m", ui.Box { h: .Fixed(52.0), align: .Center, gap: SPACE, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+                v.col("words", ui.Box { w: .Fill, h: .Hug, gap: TIGHT }) { mut v =>
+                    v.text_box("name", s.screens[m].name.clone(), .Fill, .Fixed(18.0), strong)
+                    v.text_box("hint", "Drawn in Blood on the wallpaper layer", .Fill, .Fixed(16.0), quiet)
+                }
+                group(s, "modes$m", mut v) { mut v =>
+                    for i in 0..5u64 {
+                        let mode = WIDGET_MODES[i]
+                        segment(s, "wm$i", widget_layout_label(mode), cur == mode, 68.0, .Widget { mon: m, to: mode }, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn options_page(s: Setup, mut v: ui.View<Do>) {
+    v.scroll("options", ui.Box { w: .Fill, h: .Fill, gap: HALF }) { mut v =>
+        if s.page == .Look { desktop_preview(s, mut v); widgets_section(s, mut v) }
+        options_of(s, mut v)
+    }
+}
+
+fn displays_page(s: Setup, mut v: ui.View<Do>) {
+    let strong = words_style(mut v, s.look.text)
+    let quiet = small_style(mut v, s.look.muted, false)
+    let card = card_style(s, mut v)
+    if s.left > 0 {
+        v.row("ask", ui.Box { h: .Fixed(46.0), gap: SPACE, align: .Center, pad: ui.Insets.xy(INSET, 0.0), style: card }) { mut v =>
+            v.text_box("text", "Keep these monitor settings? Back in ${s.left} s", .Fill, .Fixed(20.0), strong)
+            choice(s, "keep", "Keep", true, 80.0, .Keep, mut v)
+            choice(s, "revert", "Revert", false, 80.0, .Revert, mut v)
+        }
+    }
+    v.scroll("cards", ui.Box { w: .Fill, h: .Fill, gap: INSET }) { mut v =>
+        for m in 0..s.screens.len() {
+            let d = s.screens[m].clone()
+            let sizes = sizes_of(d.modes)
+            let rates = rates_of(d.modes, d.mode)
+            let scales = scales_of(d.mode)
+            let size = d.mode.split("@")[0].clone()
+            v.col("m$m", ui.Box { h: .Hug, gap: SPACE, pad: ui.Insets.xy(INSET, INSET), style: card }) { mut v =>
+                v.row("head", ui.Box { h: .Fixed(CONTROL), gap: SPACE, align: .Center }) { mut v =>
+                    v.col("words", ui.Box { w: .Fill, h: .Hug }) { mut v =>
+                        v.text_box("name", d.name.clone(), .Fill, .Fixed(18.0), strong)
+                        v.text_box("title", short(d.title, 46), .Fill, .Fixed(16.0), quiet)
+                    }
+                    if m > 0 { choice(s, "left$m", "Move left", false, 92.0, .Earlier { mon: m }, mut v) }
+                    choice(s, "main$m", "Main monitor", d.name == s.primary, 120.0, .Primary { mon: m }, mut v)
+                }
+                setting_line(s, "scale", "Scale", mut v) { mut v =>
+                    group(s, "g", mut v) { mut v =>
+                        for i in 0..std.num.min(scales.len(), 10u64) {
+                            let n = scales[i]
+                            segment(s, "s$m-$n", "${(n * 100 + 60) / 120}%", n == d.scale, 48.0, .Scale { mon: m, to: n }, mut v)
+                        }
+                    }
+                }
+                setting_line(s, "turn", "Rotation", mut v) { mut v =>
+                    group(s, "g", mut v) { mut v =>
+                        for i in 0..4u64 { let t = TURNS[i]; segment(s, "u$m-$t", turn_name(t), t == d.turn, 96.0, .Turn { mon: m, to: t }, mut v) }
+                    }
+                }
+                setting_line(s, "size", "Resolution", mut v) { mut v =>
+                    group(s, "g", mut v) { mut v =>
+                        for i in 0..std.num.min(sizes.len(), 5u64) { segment(s, "r$m-$i", sizes[i].replace("x", " x "), sizes[i] == size, 100.0, .Size { mon: m, at: i }, mut v) }
+                    }
+                }
+                setting_line(s, "rate", "Refresh", mut v) { mut v =>
+                    group(s, "g", mut v) { mut v =>
+                        for i in 0..std.num.min(rates.len(), 7u64) { segment(s, "h$m-$i", "${mode_parts(rates[i]).2} Hz", rates[i] == d.mode, 68.0, .Rate { mon: m, at: i }, mut v) }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn shortcuts_page(s: Setup, mut v: ui.View<Do>) {
+    let words = words_style(mut v, s.look.text)
+    let keys = small_style(mut v, s.look.muted, true)
+    let groups: Vec<str> = []
+    for b in s.binds { if !groups.contains(b.group) { groups.push(b.group.clone()) } }
+    v.scroll("binds", ui.Box { w: .Fill, h: .Fill, gap: HALF }) { mut v =>
+        for n in 0..groups.len() {
+            let name = groups[n].clone()
+            section(s, "g$n", name.clone(), mut v) { mut v =>
+                let first = true
+                for i in 0..s.binds.len() {
+                    if s.binds[i].group != name { continue }
+                    if !first { hair(s, "line$i", mut v) }
+                    first = false
+                    v.row("b$i", ui.Box { h: .Fixed(ROW), align: .Center, gap: INSET, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+                        v.text_box("what", s.binds[i].what.clone(), .Fill, .Fixed(18.0), words)
+                        v.text_box("keys", s.binds[i].keys.clone(), .Fixed(232.0), .Fixed(16.0), keys)
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn devices(s: Setup, key: str, list: Vec<Dev>, input: bool, mut v: ui.View<Do>) {
+    for i in 0..list.len() {
+        let d = list[i].clone()
+        if i > 0 { hair(s, "$key-line$i", mut v) }
+        let words = words_style(mut v, if d.on { s.look.text } else { s.look.muted })
+        let row = v.style(ui.Style { radius: ROUND, hover_bg: .Some(s.look.text.with_alpha(HOVER)), pressed_opacity: .Some(0.6) })
+        v.row("$key$i", ui.Box { h: .Fixed(ROW), align: .Center, gap: INSET, pad: ui.Insets.xy(INSET, 0.0), style: row }) { mut v =>
+            v.on_click(if input { .Input { at: i } } else { .Output { at: i } })
+            draw_icon(mut v, "glyph", if input { "mic" } else { "speaker" }, ICON, if d.on { s.look.text } else { s.look.muted })
+            v.text_box("name", short(d.title, 70), .Fill, .Fixed(18.0), words)
+        }
+    }
+}
+
+fn sound_page(s: Setup, mut v: ui.View<Do>) {
+    v.scroll("devices", ui.Box { w: .Fill, h: .Fill, gap: HALF }) { mut v =>
+        section(s, "out", "Output", mut v) { mut v => devices(s, "o", s.outputs.clone(), false, mut v) }
+        section(s, "in", "Input", mut v) { mut v => devices(s, "i", s.inputs.clone(), true, mut v) }
+    }
+}
+
+fn system_page(s: Setup, mut v: ui.View<Do>) {
+    let words = words_style(mut v, s.look.text)
+    let hint = small_style(mut v, s.look.muted, false)
+    let value = small_style(mut v, s.look.muted, true)
+    v.scroll("system", ui.Box { w: .Fill, h: .Fill, gap: HALF }) { mut v =>
+        options_of(s, mut v)
+        section(s, "screen", "Screen", mut v) { mut v =>
+            v.row("vrr", ui.Box { h: .Fixed(SETTING_ROW), gap: INSET, align: .Center, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+                v.col("words", ui.Box { w: .Fill, h: .Hug, gap: TIGHT }) { mut v =>
+                    v.text_box("name", "Variable refresh rate", .Fill, .Fixed(18.0), words)
+                    v.text_box("about", "Smoother fullscreen games. Off if the picture flickers.", .Fill, .Fixed(15.0), hint)
+                }
+                switch_key(s, "vrr", s.vrr, .Vrr, mut v)
+            }
+        }
+        section(s, "about", "This computer", mut v) { mut v =>
+            for i in 0..s.facts.len() {
+                if i > 0 { hair(s, "line$i", mut v) }
+                v.row("f$i", ui.Box { h: .Fixed(ROW), gap: INSET, align: .Center, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+                    v.text_box("name", s.facts[i].name.clone(), .Fixed(112.0), .Fixed(18.0), words)
+                    v.text_box("value", s.facts[i].value.clone(), .Fill, .Fixed(16.0), value)
+                }
+            }
+        }
+        v.row("old", ui.Box { h: .Fixed(CONTROL + SPACE), align: .Center, gap: SPACE }) { mut v =>
+            choice(s, "restart", "Restart the desktop shell", false, 200.0, .Restart, mut v)
+        }
+    }
+}
+
+pub fn draw_setup(s: Setup, mut v: ui.View<Do>) {
+    let no = ui.Mods {}
+    v.key(ui.KeyIn.F { n: 24 }, no, .Begin)
+    v.key(.Escape, no, .Close)
+
+    let l = s.look
+    let open = v.spring("open", if s.begun { 1.0 } else { 0.0 }, ui.motion.POP)
+    let panel = v.style(dialog_plate(l, open, 0.5))
+    let line = v.style(ui.Style { bg: .Some(l.text.with_alpha(HAIR)) })
+
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("ground", ui.Box { w: .Fill, h: .Fill }) { mut v => v.on_click(.Close) }
+        v.col("place", ui.Box { w: .Fill, h: .Fill, align: .Center, justify: .Center }) { mut v =>
+            v.on_click(.Close)
+            v.row("panel", ui.Box { w: .Fixed(SET_W), h: .Fixed(SET_H), gap: SPACE, pad: ui.Insets.xy(SPACE, SPACE), style: panel }) { mut v =>
+                v.on_click(.Nothing)
+                v.col("side", ui.Box { w: .Fixed(SIDE_W), h: .Fill, gap: HALF }) { mut v =>
+                    v.row("title", ui.Box { h: .Fixed(44.0), align: .Center, pad: ui.Insets.xy(INSET, 0.0) }) { mut v => headline(mut v, "Settings", l.text) }
+                    for p in [Page.Wallpaper, Page.Displays, Page.Look, Page.Input, Page.Power, Page.Apps, Page.Shortcuts, Page.Sound, Page.Graphics, Page.System] {
+                        let here = p == s.page
+                        let name = page_name(p)
+                        let plate = v.style(soft(l, here))
+                        let ink = if here { l.text } else { l.muted }
+                        let words = words_style(mut v, ink)
+                        v.row(name, ui.Box { h: .Fixed(NAV), align: .Center, gap: INSET, pad: ui.Insets.xy(INSET, 0.0), style: plate }) { mut v =>
+                            v.on_click(.Show { page: p })
+                            draw_icon(mut v, "icon", page_icon(p), ICON, ink)
+                            v.text_box("name", name, .Fill, .Fixed(20.0), words)
+                        }
+                    }
+                }
+                v.spacer_styled("line", .Fixed(1.0), .Fill, line)
+                v.col("page", ui.Box { w: .Fill, h: .Fill, gap: INSET, pad: ui.Insets.xy(INSET, SPACE) }) { mut v =>
+                    let badge = well(s, mut v)
+                    let about = small_style(mut v, l.muted, false)
+                    v.row("head", ui.Box { h: .Fixed(ROW + HALF), align: .Center, gap: INSET }) { mut v =>
+                        v.row("badge", ui.Box { w: .Fixed(CONTROL + SPACE), h: .Fixed(CONTROL + SPACE), align: .Center, justify: .Center, style: badge }) { mut v => draw_icon(mut v, "sign", page_icon(s.page), 20.0, l.text) }
+                        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: TIGHT }) { mut v =>
+                            v.row("name", ui.Box { h: .Hug }) { mut v => headline(mut v, page_name(s.page), l.text) }
+                            v.text_box("about", page_about(s.page), .Fill, .Fixed(16.0), about)
+                        }
+                    }
+                    match s.page {
+                        .Wallpaper => wallpaper_page(s, mut v)
+                        .Displays => displays_page(s, mut v)
+                        .Look | .Input | .Power | .Apps => options_page(s, mut v)
+                        .Shortcuts => shortcuts_page(s, mut v)
+                        .Sound => sound_page(s, mut v)
+                        .Graphics => graphics_page(s, mut v)
+                        .System => system_page(s, mut v)
+                    }
+                }
+            }
+        }
+    }
+}
+
+impl ui.App<Do> for Setup {
+    fn draw(s: Setup, mut v: ui.View<Do>) { draw_setup(s, mut v) }
+    fn on(mut s: Setup, msg: Do, mut cmds: ui.Cmds<Do>) { s.press(msg) }
+}

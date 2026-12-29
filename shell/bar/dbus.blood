@@ -1,0 +1,332 @@
+/// As much D-Bus as the password prompt needs: messages in and out, nothing here opens a socket.
+/// Everything that arrives is checked against its length, a broken message is `.None`.
+namespace bar
+
+/// Bytes with the paddings D-Bus wants. Little endian.
+pub struct Wire { out: std.bytes.Bytes }
+
+pub fn Wire.new() -> Wire { Wire { out: std.bytes.Bytes.new() } }
+
+pub fn Wire.pad(mut w: Wire, to: u64) { while w.out.len() % to != 0 { w.out.push_byte(0u8) } }
+
+pub fn Wire.u32(mut w: Wire, n: u32) { w.pad(4); w.out.push_u32_le(n) }
+
+/// A string or an object path.
+pub fn Wire.text(mut w: Wire, s: str) { w.u32(s.len().to_u32()); w.out.push_str(s); w.out.push_byte(0u8) }
+
+pub fn Wire.signature(mut w: Wire, s: str) { w.out.push_byte(s.len().to_u8()); w.out.push_str(s); w.out.push_byte(0u8) }
+
+/// The kinds of message.
+pub const DBUS_CALL: u8 = 1
+pub const DBUS_REPLY: u8 = 2
+pub const DBUS_ERROR: u8 = 3
+pub const DBUS_SIGNAL: u8 = 4
+
+@derive(Eq)
+pub struct Letter {
+    kind: u8
+    serial: u32 = 0
+    answers: u32 = 0        // the serial this is the answer to
+    path: str = ""
+    interface: str = ""
+    member: str = ""
+    fault: str = ""         // the name of an error
+    to: str = ""
+    sender: str = ""
+    quiet: bool = false     // the sender wants no answer
+    shape: str = ""         // the signature of the body
+    body: Vec<u8> = []
+}
+
+pub fn Letter.bytes(l: Letter) -> Vec<u8> {
+    let w = Wire.new()
+    w.out.push_byte('l')
+    w.out.push_byte(l.kind)
+    w.out.push_byte(0u8)
+    w.out.push_byte(1u8)
+    w.u32(l.body.len().to_u32())
+    w.u32(l.serial)
+    // the fields: their length is only known afterwards
+    let f = Wire.new()
+    for (code, shape, value) in [(1u8, "o", l.path.clone()), (2u8, "s", l.interface.clone()), (3u8, "s", l.member.clone()), (4u8, "s", l.fault.clone()), (6u8, "s", l.to.clone())] {
+        if value.is_empty() { continue }
+        f.pad(8)
+        f.out.push_byte(code)
+        f.signature(shape)
+        f.text(value)
+    }
+    if l.answers != 0u32 { f.pad(8); f.out.push_byte(5u8); f.signature("u"); f.u32(l.answers) }
+    if !l.shape.is_empty() { f.pad(8); f.out.push_byte(8u8); f.signature("g"); f.signature(l.shape) }
+    w.u32(f.out.len().to_u32())
+    w.out.push_bytes(f.out.view_of())      // begins at 16, so its paddings are right
+    w.pad(8)
+    w.out.push_bytes(l.body)
+    w.out.into_vec()
+}
+
+/// Reads values one after the other.
+pub struct Reader { from: Vec<u8>, at: u64 }
+
+pub fn Reader.pad(mut r: Reader, to: u64) { while r.at % to != 0 { r.at += 1 } }
+
+pub fn Reader.byte(mut r: Reader) -> Option<u8> {
+    if r.at >= r.from.len() { return .None }
+    r.at += 1
+    .Some(r.from[r.at - 1])
+}
+
+pub fn Reader.u32(mut r: Reader) -> Option<u32> {
+    r.pad(4)
+    if r.at + 4 > r.from.len() { return .None }
+    let n: u32 = 0
+    for i in 0..4u64 { n = n * 256 + r.from[r.at + 3 - i].to_u32() }
+    r.at += 4
+    .Some(n)
+}
+
+fn Reader.letters(mut r: Reader, count: u64) -> Option<str> {
+    if count > r.from.len() || r.at + count + 1 > r.from.len() { return .None }
+    let s = lossy(r.from[r.at..r.at + count])
+    r.at += count + 1
+    .Some(s)
+}
+
+pub fn Reader.text(mut r: Reader) -> Option<str> { let n = r.u32()?; r.letters(n.to_u64()) }
+
+pub fn Reader.signature(mut r: Reader) -> Option<str> { let n = r.byte()?; r.letters(n.to_u64()) }
+
+/// A variant with a text or a number in it, as text. Others are skipped safely.
+pub fn Reader.variant(mut r: Reader) -> Option<str> {
+    let shape = r.signature()?
+    if shape == "s" || shape == "o" { return r.text() }
+    if shape == "g" { return r.signature() }
+    if shape == "u" || shape == "i" || shape == "b" { let n = r.u32()?; return .Some("$n") }
+    if shape == "y" { let n = r.byte()?; return .Some("$n") }
+    if shape == "n" || shape == "q" { r.pad(2); let _ = r.byte()?; let _ = r.byte()?; return .Some("") }
+    if shape == "x" || shape == "t" || shape == "d" { r.pad(8); let _ = r.u32()?; let _ = r.u32()?; return .Some("") }
+    .None
+}
+
+/// No message to us is longer.
+const LETTER_MOST: u64 = 1_000_000
+
+/// Takes the first whole message out of what has arrived. The outer `.None`: more has to come.
+/// The inner one: it is broken, and so is everything after it.
+pub fn take_letter(mut got: std.bytes.Bytes) -> Option<Option<Letter>> { take_letter_of(mut got, LETTER_MOST) }
+
+/// The same for messages of up to `most` bytes.
+pub fn take_letter_of(mut got: std.bytes.Bytes, most: u64) -> Option<Option<Letter>> {
+    if got.len() < 16 { return .None }
+    let head = Reader { from: got.view_range(0, 16).to_vec(), at: 4 }
+    let body = (head.u32() ?? 0u32).to_u64()
+    let serial = head.u32() ?? 0u32
+    let fields = (head.u32() ?? 0u32).to_u64()
+    if got.byte(0) != 'l' || body > most || fields > most { return .Some(.None) }
+    let start = (16 + fields + 7) / 8 * 8
+    if got.len() < start + body { return .None }
+    let l = Letter { kind: got.byte(1), quiet: got.byte(2) % 2 == 1, serial: serial, body: got.view_range(start, start + body).to_vec() }
+    let r = Reader { from: got.view_range(0, 16 + fields).to_vec(), at: 16 }
+    got.consume(start + body)
+    while r.at < r.from.len() {
+        r.pad(8)
+        if r.at >= r.from.len() { break }
+        let code = r.byte() ?? 0u8
+        let .Some(value) = r.variant() else { return .Some(.None) }
+        match code {
+            1 => l.path = value
+            2 => l.interface = value
+            3 => l.member = value
+            4 => l.fault = value
+            5 => l.answers = whole_big(value).to_u32()
+            6 => l.to = value
+            7 => l.sender = value
+            8 => l.shape = value
+            _ => ()
+        }
+    }
+    .Some(.Some(l))
+}
+
+/// What polkit wants to know, and from whom.
+@derive(Eq)
+pub struct Plea { message: str, cookie: str, users: Vec<u64> }
+
+/// The body of `BeginAuthentication`: action, message, icon, details, cookie and who may say yes.
+pub fn read_plea(l: Letter) -> Option<Plea> {
+    if l.shape != "sssa{ss}sa(sa{sv})" { return .None }
+    let r = Reader { from: l.body.clone(), at: 0 }
+    let _ = r.text()?
+    let message = r.text()?
+    let _ = r.text()?
+    let more = r.u32()?.to_u64()
+    r.pad(8)
+    let end = r.at + more
+    while r.at < end { r.pad(8); let _ = r.text()?; let _ = r.text()? }
+    let cookie = r.text()?
+    let users: Vec<u64> = []
+    let list = r.u32()?.to_u64()
+    r.pad(8)
+    let last = r.at + list
+    while r.at < last {
+        r.pad(8)
+        let kind = r.text()?
+        let size = r.u32()?.to_u64()
+        r.pad(8)
+        let stop = r.at + size
+        while r.at < stop {
+            r.pad(8)
+            let key = r.text()?
+            let value = r.variant()?
+            if kind == "unix-user" && key == "uid" { users.push(whole_big(value)) }
+        }
+    }
+    if cookie.is_empty() || cookie.contains("\n") { return .None }
+    .Some(Plea { message: message, cookie: cookie, users: users })
+}
+
+/// The name of a user in /etc/passwd.
+pub fn name_of(passwd: str, uid: u64) -> str {
+    for line in passwd.lines() {
+        let f = line.split(":")
+        if f.len() > 3 && f[2] == "$uid" { return f[0].clone() }
+    }
+    ""
+}
+
+/// Who is asked: you if you may, else the administrator, else the first.
+pub fn whom(users: Vec<u64>, me: u64) -> Option<u64> {
+    if users.contains(me) { return .Some(me) }
+    if users.contains(0) { return .Some(0) }
+    if users.is_empty() { .None } else { .Some(users[0]) }
+}
+
+/// The helper writes what is not ASCII as `\303\274`.
+pub fn unescaped(text: str) -> str {
+    let raw = std.bytes.of_str(text)
+    let out = std.bytes.Bytes.new()
+    let i: u64 = 0
+    while i < raw.len() {
+        if raw[i] != 92 || i + 1 >= raw.len() { out.push_byte(raw[i]); i += 1; continue }
+        let c = raw[i + 1]
+        if c >= '0' && c <= '7' {
+            let n: u64 = 0
+            i += 1
+            for _ in 0..3u64 { if i < raw.len() && raw[i] >= '0' && raw[i] <= '7' { n = n * 8 + (raw[i] - '0').to_u64(); i += 1 } }
+            out.push_byte((n % 256).to_u8())
+            continue
+        }
+        out.push_byte(if c == 'n' || c == 't' { ' ' } else { c })
+        i += 2
+    }
+    lossy(out.view_of())
+}
+
+/// Lowercase hex of a string's bytes, for SASL EXTERNAL.
+pub fn hex_of(text: str) -> str {
+    let hex = "0123456789abcdef"
+    let out = ""
+    for b in std.bytes.of_str(text) {
+        let hi = (b / 16u8).to_u64()
+        let lo = (b % 16u8).to_u64()
+        out.push(hex[hi..hi + 1])
+        out.push(hex[lo..lo + 1])
+    }
+    out
+}
+
+/// `org.freedesktop.DBus.Hello`.
+pub fn hello_letter(serial: u32) -> Letter {
+    Letter { kind: DBUS_CALL, serial: serial, path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus", member: "Hello", to: "org.freedesktop.DBus" }
+}
+
+/// `org.freedesktop.DBus.AddMatch` for subscribing to system bus signals without extra helper processes.
+pub fn add_match_letter(serial: u32, rule: str) -> Letter {
+    let w = Wire.new()
+    w.text(rule)
+    Letter { kind: DBUS_CALL, serial: serial, path: "/org/freedesktop/DBus", interface: "org.freedesktop.DBus", member: "AddMatch", to: "org.freedesktop.DBus", shape: "s", body: w.out.into_vec() }
+}
+
+/// `org.freedesktop.PolicyKit1.Authority.RegisterAuthenticationAgent` for this session.
+pub fn register_agent_letter(serial: u32, session: str, locale: str, path: str) -> Letter {
+    let w = Wire.new()
+    w.text("unix-session")
+    let d = Wire.new()
+    d.text("session-id")
+    d.signature("s")
+    d.text(session)
+    w.u32(d.out.len().to_u32())
+    w.pad(8)
+    w.out.push_bytes(d.out.view_of())
+    w.text(locale)
+    w.text(path)
+    Letter {
+        kind: DBUS_CALL, serial: serial
+        path: "/org/freedesktop/PolicyKit1/Authority"
+        interface: "org.freedesktop.PolicyKit1.Authority"
+        member: "RegisterAuthenticationAgent"
+        to: "org.freedesktop.PolicyKit1"
+        shape: "(sa{sv})ss"
+        body: w.out.into_vec()
+    }
+}
+
+/// Empty reply to a D-Bus method call.
+pub fn reply_letter(serial: u32, to: str, answers: u32) -> Letter {
+    Letter { kind: DBUS_REPLY, serial: serial, answers: answers, to: to.clone() }
+}
+
+/// Error reply to a D-Bus method call.
+pub fn error_letter(serial: u32, to: str, answers: u32, fault: str, message: str) -> Letter {
+    let w = Wire.new()
+    w.text(message)
+    Letter { kind: DBUS_ERROR, serial: serial, answers: answers, fault: fault.clone(), to: to.clone(), shape: "s", body: w.out.into_vec() }
+}
+
+/// The cookie in `CancelAuthentication`.
+pub fn read_cancel(l: Letter) -> Option<str> {
+    if l.shape != "s" { return .None }
+    let r = Reader { from: l.body.clone(), at: 0 }
+    r.text()
+}
+
+/// Real UID from `/proc/self/status`.
+pub fn uid_of_status(status: str) -> Option<u64> {
+    for line in status.lines() {
+        if !line.starts_with("Uid:") { continue }
+        let rest = line[4..line.len()].trim()
+        let first = rest.split("\t")[0].split(" ")[0]
+        if first.is_empty() { return .None }
+        let n = std.num.parse_u64(first) catch {
+            Malformed { .. } => return .None
+            std.Overflow { .. } => return .None
+        }
+        return .Some(n)
+    }
+    .None
+}
+
+/// What `polkit-agent-helper-1` writes on stdout, one line at a time.
+@derive(Eq)
+pub enum HelperLine {
+    Ask { prompt: str, visible: bool }
+    Note { text: str, error: bool }
+    Success
+    Failure
+    Ignore
+}
+
+fn clean_prompt(s: str) -> str {
+    let t = s.trim()
+    if t.ends_with(":") { t[0..t.len() - 1].trim().clone() } else { t.clone() }
+}
+
+pub fn parse_helper_line(line: str) -> HelperLine {
+    let t = line.trim()
+    if t == "SUCCESS" { return .Success }
+    if t == "FAILURE" { return .Failure }
+    if t.starts_with("PAM_PROMPT_ECHO_OFF ") { return HelperLine.Ask { prompt: clean_prompt(unescaped(t[20..t.len()])), visible: false } }
+    if t.starts_with("PAM_PROMPT_ECHO_ON ") { return HelperLine.Ask { prompt: clean_prompt(unescaped(t[19..t.len()])), visible: true } }
+    if t.starts_with("PAM_ERROR_MSG ") { return HelperLine.Note { text: unescaped(t[14..t.len()]).trim().clone(), error: true } }
+    if t.starts_with("PAM_TEXT_INFO ") { return HelperLine.Note { text: unescaped(t[14..t.len()]).trim().clone(), error: false } }
+    .Ignore
+}

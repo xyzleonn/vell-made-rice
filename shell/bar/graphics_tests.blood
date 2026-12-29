@@ -1,0 +1,62 @@
+namespace bar
+
+const STATS: str = "{\"status\":\"ok\",\"data\":{\"fan\":{\"control_enabled\":false,\"pwm_current\":76,\"speed_current\":998,\"pwm_max\":255,\"pmfw_info\":{}},\"nvidia_thermal_info\":{\"target_temp_default\":83},\"clockspeed\":{\"gpu_clockspeed\":1725,\"sensors\":{\"SM\":1725}},\"vram\":{\"total\":8589934592,\"used\":936312832},\"power\":{\"current\":29.94,\"cap_current\":220.0,\"cap_max\":240.0,\"cap_min\":100.0,\"cap_default\":220.0},\"temps\":{\"GPU\":{\"current\":31.0,\"crit\":98.0,\"crit_hyst\":null,\"primary\":true},\"VRAM\":{\"current\":33.0,\"crit\":null}},\"busy_percent\":4,\"throttle_info\":{}}}"
+
+fn card_from(stats: str) -> Card {
+    let .Some(c) = read_card("RTX\n620.85\n$stats\n") else { assert false; return Card { name: "", driver: "", heat: 0, busy: 0, used: 0, total: 0, clock: 0, watts: 0, cap: 0, cap_min: 0, cap_max: 0, cap_default: 0, fan: 0, rpm: 0, has_fan: false, way: .None } }
+    c
+}
+
+test "the card's state out of LACT's answer" {
+    let c = card_from(STATS)
+    assert c.name == "RTX" && c.driver == "620.85" && c.heat == 31 && c.busy == 4 && c.used == 893 && c.total == 8192
+    assert c.clock == 1725 && c.watts == 30 && c.cap == 220 && c.fan == 30 && c.rpm == 998 && c.way == .Some(.Auto)
+    assert read_card("") is .None && read_card("a\nb\nnonsense\n") is .None && read_card("a\nb\n{\"status\":\"error\"}\n") is .None
+}
+
+test "a card without fan or limit has neither" {
+    let c = card_from("{\"status\":\"ok\",\"data\":{\"fan\":{},\"temps\":{\"edge\":{\"current\":50.0}}}}")
+    assert !c.has_fan && c.heat == 50 && cap_steps(c).is_empty() && next_cap(c, true) == 0
+}
+
+test "the card with its own memory comes first" {
+    assert pick_card("{\"status\":\"ok\",\"data\":[{\"id\":\"a\",\"name\":\"In the CPU\",\"device_type\":\"Integrated\"},{\"id\":\"b\",\"name\":\"RTX\",\"device_type\":\"Dedicated\"}]}") == .Some(("b", "RTX"))
+    assert pick_card("{\"status\":\"ok\",\"data\":[]}") is .None && pick_card("") is .None
+}
+
+test "limits stay within what the card allows" {
+    let c = card_from(STATS)
+    let steps = cap_steps(c)
+    assert steps[0] == 100 && steps[steps.len() - 1] == 240 && steps.len() == 15
+    assert next_cap(c, true) == 230 && next_cap(c, false) == 210
+    c.cap = 240
+    assert next_cap(c, true) == 240
+    c.cap = 215
+    assert next_cap(c, true) == 220 && next_cap(c, false) == 210
+    c.cap_max = 225
+    c.cap_default = 213
+    let odd = cap_steps(c)
+    assert odd.contains(213) && odd.contains(225) && !odd.contains(230)
+}
+
+test "one thing changes and the rest of LACT's settings stays" {
+    let had = "{\"status\":\"ok\",\"data\":{\"fan_control_enabled\":false,\"power_cap\":200.0,\"gpu_clock_offsets\":{\"0\":-64}}}"
+    let .Some(power) = changed_config(had, "power", "180") else { assert false; return }
+    assert power.contains("\"power_cap\": 180.0") && power.contains("{\"0\":-64}") && !power.contains("\n")
+    let .Some(own) = changed_config(had, "power", "default") else { assert false; return }
+    assert own.contains("\"power_cap\": null")
+    let .Some(cool) = changed_config("{\"status\":\"ok\",\"data\":null}", "fan", "cool") else { assert false; return }
+    assert cool.contains("\"fan_control_enabled\": true") && cool.contains("\"mode\":\"curve\"") && cool.contains("\"40\":0.4")
+    let .Some(auto) = changed_config("{\"status\":\"ok\",\"data\":$cool}", "fan", "auto") else { assert false; return }
+    assert auto.contains("\"fan_control_enabled\": false") && auto.contains("\"mode\":\"curve\"")
+    assert changed_config(had, "fan", "off") is .None && changed_config(had, "clock", "1") is .None
+}
+
+fn way_with(mode: str, last: str) -> Option<FanWay> {
+    let fan = "{\"control_enabled\":true,\"control_mode\":\"MODE\",\"static_speed\":1.0,\"curve\":{\"40\":0.4,\"50\":0.55,\"60\":0.7,\"70\":0.85,\"80\":LAST},\"pwm_current\":100}"
+    card_from("{\"status\":\"ok\",\"data\":{\"fan\":${fan.replace("MODE", mode).replace("LAST", last)}}}").way
+}
+
+test "the way of the fan is known again" {
+    assert way_with("curve", "1.0") == .Some(.Cool) && way_with("static", "1.0") == .Some(.Full) && way_with("curve", "0.9") is .None
+}

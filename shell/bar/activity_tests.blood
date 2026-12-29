@@ -1,0 +1,7 @@
+namespace bar
+
+test "the last word about activity counts" {
+    assert heard_activity("", true)
+    assert !heard_activity("rice:active\nrice:idle\n", true)
+    assert heard_activity("rice:idle\nrice:active\n", false)
+}

@@ -1,0 +1,45 @@
+/// The window of a panel. It covers the screen, so that a click beside the panel arrives too.
+namespace bar
+
+struct Sheet<A, M> { win: ui.Window, scene: ui.Scene<M>, app: A, fresh: bool, keyed: bool }
+
+fn open_sheet<A: ui.App<M>, M: std.Storable>(name: str, move app: A) -> Option<Sheet<A, M>> needs { ui.WindowHost, ui.WaylandHost } {
+    let win = ui.Window.open_layer(1280.0, 800.0, name, .Dark, .FloatingPanel {}, ui.WaylandOptions {
+        r#layer: .Some(.Overlay), top: .Some(0), right: .Some(0), bottom: .Some(0), left: .Some(0), exclusive_zone: -1, keyboard: .Exclusive
+    })
+    if !win.is_open() { return .None }
+    let _ = win.font(TEXT_FACE, "Inter", 2)      // semibold, as in the bar
+    .Some(Sheet { win: win, scene: ui.Scene.new<M>(1280.0, 800.0), app: app, fresh: true, keyed: false })
+}
+
+/// Draws if something changed, then takes in keys and the mouse. False once the window is gone.
+/// After the first picture the app gets an F24, a key nobody has: only then can it put the focus somewhere.
+fn Sheet.round<A: ui.App<M>, M: std.Storable + std.Clone>(mut s: Sheet<A, M>, wait_ms: u64) -> bool needs { ui.WindowHost, std.sys.Clock } {
+    let kind = s.scene.step_host(s.app, mut s.win)
+    if !(kind is .Idle) || s.win.has_pending_submit() { let _ = s.win.present(mut s.scene, kind, s.scene.wants_frame()) }
+    if s.fresh {
+        s.fresh = false
+        // The scene still has the time from before the window opened. A spring let go now would have run
+        // half its way unseen, so the clock is set first. Keys wait in the window meanwhile.
+        s.scene.input(mut s.app, ui.Input.Tick { now_ns: std.sys.Clock.now() })
+        s.scene.input(mut s.app, ui.Input.Key { key: .F { n: 24 }, mods: ui.Mods {} })
+    }
+    let events: Vec<ui.engine.HostEvent> = Vec.filled(32, EMPTY_EVENT)
+    let alive = s.win.poll_inputs(if s.scene.wants_frame() { 1 } else { wait_ms }, mut events, mut s.scene, mut s.app, ui.OutlineText {})
+    s.keyed = for e in events { if e.kind == ui.engine.EV_KEY || e.kind == ui.engine.EV_TEXT { break true } } else { false }
+    alive
+}
+
+/// The caret blinks, and stands still while somebody types. True if it has to be drawn again.
+fn beat(mut b: ui.FieldBlink, keyed: bool, now: u64) -> bool {
+    let before = b.visible
+    if keyed { b.wake() }
+    let _ = b.tick(now)
+    b.visible != before
+}
+
+/// The style of a place to type. The words that stand there before anything is typed are quiet.
+fn typing_style<Msg>(l: Look, empty: bool, blink: ui.FieldBlink, mut v: ui.View<Msg>) -> ui.StyleId {
+    let lit = v.spring("caret", if blink.visible { 1.0 } else { 0.0 }, ui.motion.LEAD)
+    v.style(ui.Style { color: .Some(if empty { l.muted } else { l.text }), font: field_font(), caret_ink: .Some(l.primary.with_alpha(std.num.clamp(lit, 0.0, 1.0))), radius: ROUND, bg: .Some(l.raised) })
+}

@@ -1,0 +1,45 @@
+namespace bar
+
+test "widget layout parsing and orientation auto-resolve" {
+    assert parse_widget_layout("bento") == .Bento
+    assert parse_widget_layout("Editorial") == .Editorial
+    assert parse_widget_layout("portrait") == .Portrait
+    assert parse_widget_layout("off") == .Off
+    assert parse_widget_layout("") == .Auto
+    assert resolve_widget_layout(.Auto, 2560.0, 1440.0) == .Editorial
+    assert resolve_widget_layout(.Auto, 1080.0, 1920.0) == .Portrait
+    assert resolve_widget_layout(.Bento, 1080.0, 1920.0) == .Bento
+}
+
+test "widget settings roundtrip per monitor" {
+    let s = "{\"primary\": \"DP-1\"}"
+    assert widget_layout_of(s, "DP-1") == .Auto
+    let .Some(one) = with_widget_layout(s, ["DP-1", "DP-2"], "DP-1", .Bento) else { assert false; return }
+    assert widget_layout_of(one, "DP-1") == .Bento && widget_layout_of(one, "DP-2") == .Auto
+    let .Some(two) = with_widget_layout(one, ["DP-1", "DP-2"], "DP-2", .Off) else { assert false; return }
+    assert widget_layout_of(two, "DP-1") == .Bento && widget_layout_of(two, "DP-2") == .Off
+}
+
+test "proc stat cpu and meminfo parsing" {
+    let stat = "cpu  100 0 50 850 0 0 0 0 0 0\ncpu0 50 0 25 425\n"
+    assert parse_cpu_times(stat) == .Some((850, 1000))
+    assert cpu_percent(850, 1000, 920, 1100) == 30
+    let mem = "MemTotal:       32768000 kB\nMemFree:         2000000 kB\nMemAvailable:   26214400 kB\n"
+    let (used_t, tot, pct) = parse_meminfo(mem)
+    assert tot == 31 && used_t == 63 && pct == 20
+    assert format_tenths_gb(54) == "5.4 GB"
+}
+
+test "gpu, weather, and upcoming events parsing" {
+    assert parse_gpu_stats("12, 41\n") == .Some((12, 41))
+    assert parse_gpu_stats("") is .None
+    let wx = "{\"current\":{\"temperature_2m\":4.3,\"weather_code\":0,\"is_day\":0}}"
+    assert parse_current_weather(wx) == .Some(("4° Clear", "moon"))
+    let dates: Vec<Coming> = [
+        Coming { uid: "1", title: "Past", start: "2026-12-28T09:00:00" }
+        Coming { uid: "2", title: "Standup", start: "2026-12-28T10:00:00" }
+        Coming { uid: "3", title: "Holiday", start: "2026-12-29", allDay: true }
+    ]
+    let up = upcoming_events(dates, "2026-12-28T09:30", 3)
+    assert up.len() == 2 && up[0] == WidgetEvent { time: "10:00", title: "Standup" } && up[1] == WidgetEvent { time: "All day", title: "Holiday" }
+}

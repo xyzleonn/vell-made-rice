@@ -1,0 +1,86 @@
+/// How the usage panel looks.
+namespace bar
+
+const METER_W: f32 = QUICK_W - 2.0 * QUICK_PAD - 2.0 * SPACE
+
+/// The meter fills from nothing to its place.
+fn limit_view(u: Usage, at: u64, limit: Limit, mut v: ui.View<Use>) {
+    let l = u.look
+    let grown = std.num.clamp(v.spring("fill$at", if u.begun { limit.used.to_f32() } else { 0.0 }, ui.motion.MORPH), 0.0, 100.0)
+    let ink = if limit.used >= 90 { l.error } else { l.text }
+    let filled = METER_W * grown / 100.0
+    let fill = v.style(ui.Style { bg: .Some(ink), radius: 3.0 })
+    let rest = v.style(ui.Style { bg: .Some(l.text.with_alpha(STRONG)), radius: 3.0 })
+    let name = words_style(mut v, l.text)
+    let number = small_style(mut v, ink, true)
+    let quiet = small_style(mut v, l.muted, false)
+    v.col("limit$at", ui.Box { h: .Hug, gap: HALF }) { mut v =>
+        v.row("head", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v =>
+            v.text_box("name", limit.title, .Fill, .Fixed(20.0), name)
+            v.text_box("used", "${limit.used}%", .Fixed(48.0), .Fixed(20.0), number)
+        }
+        v.stack("meter", ui.Box { w: .Fixed(METER_W), h: .Fixed(6.0) }) { mut v =>
+            v.row("rest", ui.Box { w: .Fixed(METER_W), h: .Fixed(6.0), style: rest }) { mut _v => }
+            if filled >= 1.0 { v.row("fill", ui.Box { w: .Fixed(std.num.max(filled, 6.0)), h: .Fixed(6.0), style: fill }) { mut _v => } }
+        }
+        v.text_box("resets", resets_in(limit.left), .Fill, .Fixed(17.0), quiet)
+    }
+}
+
+/// Three quarters of a circle, turned to `angle` degrees.
+fn spinner(mut v: ui.View<Use>, ink: ui.Color, angle: f32) {
+    v.canvas("spin", ui.Size { w: ICON, h: ICON }) { c, _ => Pen { k: ICON / 24.0, ink: ink }.arc(12.0, 12.0, 8.0, angle, angle + 270.0, mut c) }
+}
+
+pub fn draw_usage(u: Usage, mut v: ui.View<Use>) {
+    let no = ui.Mods {}
+    v.key(ui.KeyIn.F { n: 24 }, no, .Begin)
+    v.key(.Escape, no, .Close)
+
+    let l = u.look
+    let open = v.spring("open", if u.begun { 1.0 } else { 0.0 }, ui.motion.POP)
+    let panel = v.style(menu_plate(l, open, if u.at > 0.0 { 0.5 } else { 1.0 }))
+    let quiet = small_style(mut v, l.muted, false)
+    let again = v.style(soft(l, false))
+    let sign = l.text
+    let said = small_style(mut v, l.muted, true)
+
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("ground", ui.Box { w: .Fill, h: .Fill }) { mut v => v.on_click(.Close) }
+        v.col("place", ui.Box { w: .Fill, h: .Hug, align: if u.at > 0.0 { .Start } else { .End }, pad: ui.Insets { left: if u.at > 0.0 { under(u.at, QUICK_W, v.width()) } else { EDGE }, top: HEIGHT + INSET - 16.0 * (1.0 - open), right: EDGE, bottom: 0.0, specified: true } }) { mut v =>
+            v.on_click(.Close)
+            v.col("panel", ui.Box { w: .Fixed(QUICK_W), h: .Hug, gap: MENU_GAP, pad: ui.Insets.xy(QUICK_PAD, QUICK_PAD), style: panel }) { mut v =>
+                v.on_click(.Nothing)
+                v.row("head", ui.Box { h: .Fixed(CONTROL), align: .Center, pad: ui.Insets { left: SPACE, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                    headline(mut v, "AI usage", l.text)
+                    let state = if u.busy { "Checking…" } else { u.note }
+                    if !state.is_empty() { v.text_box("state", state.clone(), .Fixed(80.0), .Fixed(17.0), said) }
+                    v.row("refresh", ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: again }) { mut v =>
+                        v.on_click(.Refresh)
+                        if u.busy { spinner(mut v, sign, ((u.tick * 24) % 360).to_f32()) } else { draw_icon(mut v, "glyph", "rotate-cw", ICON, sign) }
+                    }
+                }
+                match u.limits {
+                    .None => v.text_box("wait", "Loading", .Fill, .Fixed(20.0), quiet)
+                    .Some(all) => {
+                        if all.is_empty() { v.text_box("none", "No current limits", .Fill, .Fixed(20.0), quiet) }
+                        for tool in ["Claude", "Codex", "Antigravity"] {
+                            let there = for x in all { if x.tool == tool { break true } } else { false }
+                            if !there { continue }
+                            rule("above-$tool", l, .Fixed(PAGE_WIDE), mut v)
+                            v.col(tool, ui.Box { h: .Hug, gap: SPACE, pad: ui.Insets.xy(SPACE, HALF) }) { mut v =>
+                                let ago = std.u64.MAX
+                                for x in all { if x.tool == tool && x.ago < ago { ago = x.ago } }
+                                v.row("about", ui.Box { h: .Fixed(17.0), align: .Center }) { mut v =>
+                                    v.text_box("tool", tool, .Fill, .Fixed(17.0), quiet)
+                                    v.text_box("checked", last_checked(ago), .Fixed(176.0), .Fixed(17.0), said)
+                                }
+                                for i in 0..all.len() { if all[i].tool == tool { limit_view(u, i, all[i].clone(), mut v) } }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}

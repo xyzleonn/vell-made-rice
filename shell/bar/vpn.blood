@@ -1,0 +1,134 @@
+/// The VPN panel. It only runs `threadgate` and shows what it says.
+namespace bar
+
+@derive(Copy, Eq)
+pub enum Vpn {
+    Begin
+    Close
+    Nothing
+    Connect
+    Disconnect
+    Block
+    Leaks
+    Profile
+}
+
+pub struct Tunnel {
+    state: str = ""                 // as `threadgate watch` names it, empty while unknown
+    kill: bool = false              // everything outside the tunnel is blocked
+    details: str = ""               // address and answer time, while secured
+    log: Vec<str> = []              // what the last command said
+    busy: bool = false
+    look: Look
+    closing: bool = false
+    begun: bool = false
+    at: f32 = 0.0                  // the bar icon it hangs under; 0 at the right edge
+    want: Option<Vpn> = Option.None
+    net: str = ""                   // the interface measured: the tunnel, else the way out
+    rx: u64 = 0                     // bytes since it came up
+    tx: u64 = 0
+    seen: u64 = 0                   // when, in ns
+    down: Vec<u64> = []             // bytes a second, the newest last
+    up: Vec<u64> = []
+}
+
+/// The newest state in what `threadgate watch` wrote: its name and the kill switch.
+pub fn read_tunnel(text: str, state: str, kill: bool) -> (str, bool) {
+    let name = state.clone()
+    let blocks = kill
+    for line in text.lines() {
+        let parts = line.split("\"state\":\"")
+        if parts.len() < 2 { continue }
+        name = parts[1].split("\"")[0].clone()
+        blocks = line.contains("\"killSwitch\":true")
+    }
+    (name, blocks)
+}
+
+pub fn tunnel_title(state: str) -> str {
+    match state {
+        "missing" => "No VPN profile"
+        "disconnected" => "Disconnected"
+        "connecting" => "Connecting"
+        "checking" => "Checking"
+        "secured" => "Secured"
+        "unreachable" => "Server not answering"
+        "disconnecting" => "Disconnecting"
+        "error" => "Unknown state"
+        _ => "Loading"
+    }
+}
+
+/// What `vpn-profile` is to do; empty while the tunnel is in use.
+pub fn profile_choice(state: str) -> str {
+    match state {
+        "missing" => "new"
+        "disconnected" => "replace"
+        _ => ""
+    }
+}
+
+/// The arguments of `threadgate` for a press; empty for what is no command.
+pub fn tunnel_command(msg: Vpn, state: str, kill: bool) -> Vec<str> {
+    match msg {
+        .Connect => ["up"]
+        .Disconnect => ["down"]
+        // off always works, on needs a tunnel that answers
+        .Block => if kill { ["killswitch", "off"] } else if state == "secured" { ["killswitch", "on"] } else { [] }
+        .Leaks => if state == "secured" { ["leakcheck"] } else { [] }
+        _ => []
+    }
+}
+
+impl ui.App<Vpn> for Tunnel {
+    fn draw(s: Tunnel, mut v: ui.View<Vpn>) { draw_vpn(s, mut v) }
+    fn on(mut s: Tunnel, msg: Vpn, mut cmds: ui.Cmds<Vpn>) {
+        match msg {
+            .Begin => s.begun = true
+            .Close => s.closing = true
+            .Nothing => ()
+            _ => s.want = .Some(msg)
+        }
+    }
+}
+
+/// How many seconds the graphs look back.
+pub const SAMPLES: u64 = 40
+
+/// Three lines: the interface, its bytes received and sent. A rate needs two answers of the same one.
+pub fn Tunnel.take_traffic(mut t: Tunnel, text: str, now: u64) {
+    let lines: Vec<str> = []
+    for l in text.lines() { lines.push(l.trim().clone()) }
+    if lines.len() < 3 || lines[0].is_empty() { return }
+    let rx = whole_big(lines[1].clone())
+    let tx = whole_big(lines[2].clone())
+    if lines[0] == t.net && now > t.seen && rx >= t.rx && tx >= t.tx {
+        let ms = std.num.max((now - t.seen) / 1000000, 1)
+        keep(mut t.down, (rx - t.rx) * 1000 / ms)
+        keep(mut t.up, (tx - t.tx) * 1000 / ms)
+    } else {
+        t.down = []
+        t.up = []
+    }
+    t.net = lines[0].clone()
+    t.rx = rx
+    t.tx = tx
+    t.seen = now
+}
+
+fn keep(mut v: Vec<u64>, value: u64) {
+    v.push(value)
+    if v.len() > SAMPLES {
+        let rest: Vec<u64> = []
+        for i in 1u64..v.len() { rest.push(v[i]) }
+        v = move rest
+    }
+}
+
+/// `3 KB`, `1.2 MB`, `4.5 GB`.
+pub fn amount(b: u64) -> str {
+    if b < 1000000 { return "${b / 1000} KB" }
+    let (unit, name) = if b < 1000000000 { (100000u64, "MB") } else { (100000000u64, "GB") }
+    let tenths = b / unit
+    "${tenths / 10}.${tenths % 10} $name"
+}

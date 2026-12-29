@@ -1,0 +1,248 @@
+/// What the bar looks like: one floating black strip, the title bar of the desktop. The Arch logo (the system menu), the
+/// workspaces and the title on the left, the clock in the middle, the system on the right.
+namespace bar
+
+/// Of the window: the strip and the gap above it.
+pub const HEIGHT: f32 = 52.0
+const EDGE: f32 = INSET    // from the sides of the screen
+const TOP: f32 = INSET
+const STRIP: f32 = 40.0
+const KEY: f32 = 28.0       // everything that can be pressed is this high
+const PAD: f32 = (STRIP - KEY) / 2.0      // inside the strip, to its ends
+const GAP: f32 = INSET
+
+/// Slots for the fonts, see `Window.font` in main.blood. Icons are drawn in glyphs.blood, the Arch
+/// logo comes from the Nerd Font.
+pub const TEXT_FACE: u8 = ui.FACE_USER
+
+@derive(Eq)
+pub struct Model {
+    monitor: Monitor
+    look: Look
+    status: Status
+    clock: Clock
+    art: Vec<ui.ImageId> = []   // the icons as pictures; without them they are drawn
+    art_pt: f32 = 0.0
+    open: str = ""      // the item whose panel is open
+    tray: bool = false  // programs have icons in the tray
+}
+
+/// The day and the time, drawn in two shades.
+@derive(Eq)
+pub struct Clock { date: str, time: str }
+
+@derive(Copy, Eq)
+pub enum Msg {
+    Go { id: i64 }
+    Volume        // the slider under the icon
+    Network       // the Wi-Fi list
+    Devices       // the Bluetooth list
+    VolumeStep { up: bool, fine: bool }
+    Menu          // the system menu under the logo
+    Player
+    Calendar      // under the clock
+    Usage
+    VpnWindow
+    Update
+    Film         // stop filming
+    Notes         // the notifications
+    Tray          // the box with the icons of programs
+}
+
+pub fn clock_text(t: std.time.DateTime) -> Clock {
+    let day = std.time.format_civil(t, "%a")
+    let month = std.time.format_civil(t, "%b")
+    let number = std.time.format_civil(t, "%d")
+    let number = if number.starts_with("0") { number[1..].clone() } else { number }
+    Clock { date: "$day $number $month", time: std.time.format_civil(t, "%H:%M") }
+}
+
+fn text_font() -> ui.Font { ui.Font { size_pt: TEXT_PT, face: TEXT_FACE, explicit_face: true } }
+// The strip reads larger than the panels below it.
+/// A panel's heading, in the type of the bar.
+fn headline<Msg>(mut v: ui.View<Msg>, title: str, color: ui.Color) {
+    let ink = v.style(ui.Style { color: .Some(color), font: strip_font(), text_align: .Some(.Left) })
+    v.text_box("title", title, .Fill, .Fixed(22.0), ink)
+}
+
+fn strip_font() -> ui.Font { ui.Font { size_pt: BAR_PT, face: TEXT_FACE, explicit_face: true } }
+
+fn sound_icon(s: Sound) -> str {
+    if s.muted || s.percent == 0 { return "volume-x" }
+    if s.percent < 34 { "volume" } else if s.percent < 67 { "volume-1" } else { "volume-2" }
+}
+
+fn battery_icon(b: Battery) -> str {
+    if b.charging { return "battery-charging" }
+    let steps: Vec<str> = ["battery-warning", "battery", "battery-low", "battery-low", "battery-medium", "battery-medium", "battery-medium", "battery-full", "battery-full", "battery-full", "battery-full"]
+    steps[std.num.min(b.percent, 100) / 10].clone()
+}
+
+struct Item { key: str, icon: str, text: str, color: ui.Color }
+
+/// What is on the right, without the parts this computer does not have.
+fn items(m: Model) -> Vec<Item> {
+    let l = m.look
+    let out: Vec<Item> = []
+    if m.status.sound is .Some(s) {
+        out.push(Item { key: "sound", icon: sound_icon(s), text: "", color: if s.muted { l.muted } else { l.text } })
+    }
+    match m.status.net {
+        .Some(.Wired) => ()   // a cable is the normal case, nothing to say
+        .Some(.Wifi { name }) => out.push(Item { key: "net", icon: "wifi", text: short(name, 20), color: l.text })
+        .Some(.Off) => out.push(Item { key: "net", icon: "wifi-off", text: "", color: l.muted })
+        .None => ()
+    }
+    if m.status.bluetooth is .Some(b) {
+        let icon = if !b.on { "bluetooth-off" } else if b.devices > 0 { "bluetooth-connected" } else { "bluetooth" }
+        out.push(Item { key: "bluetooth", icon: icon, text: "", color: if b.on { l.text } else { l.muted } })
+    }
+    if m.status.battery is .Some(b) {
+        out.push(Item { key: "battery", icon: battery_icon(b), text: "${b.percent}%", color: if b.percent <= 15 && !b.charging { l.error } else { l.text } })
+    }
+    out
+}
+
+/// The model the app in front belongs to, with its usage.
+pub fn active_model(app: str, s: Status) -> (str, Option<u64>) {
+    if app.contains("Claude") { return ("Claude", s.usage) }
+    if app.contains("Codex") { return ("Codex", s.codex) }
+    if app.contains("Antigravity") { return ("Antigravity", s.antigravity) }
+    ("", .None)
+}
+
+/// The right side from left to right. The battery, where there is one, ends it.
+pub fn in_order(a: Vec<Item>, b: Vec<Item>) -> Vec<Item> {
+    let out: Vec<Item> = []
+    for key in ["player", "tray", "film", "mic", "updates", "sound", "net", "bluetooth", "vpn", "usage", "notes", "battery"] {
+        for i in a { if i.key == key { out.push(i.clone()) } }
+        for i in b { if i.key == key { out.push(i.clone()) } }
+    }
+    out
+}
+
+/// The tray, what plays, the usage, the VPN and the notifications.
+fn extras(m: Model, narrow: bool) -> Vec<Item> {
+    let l = m.look
+    let s = m.status
+    let out: Vec<Item> = []
+    if m.tray { out.push(Item { key: "tray", icon: "chevron-down", text: "", color: l.text }) }
+    if s.media is .Some(p) {
+        // a screen on end has half the room: shorter, so that nothing wraps
+        let by = if p.artist.is_empty() { "" } else { "  ·  ${short(p.artist, if narrow { 10 } else { 16 })}" }
+        out.push(Item { key: "player", icon: "", text: "${short(p.title, if narrow { 12 } else { 22 })}$by", color: if p.playing { l.text } else { l.muted } })
+    }
+    if s.filming { out.push(Item { key: "film", icon: "film", text: "", color: l.error }) }
+    // only while something listens
+    if !s.mic.is_empty() { out.push(Item { key: "mic", icon: "mic", text: short(s.mic, if narrow { 12 } else { 24 }), color: l.text }) }
+    // only the icon, unless the window in front is one of the models: then its five hours
+    if s.plans || s.usage is .Some(_) || s.codex is .Some(_) || s.antigravity is .Some(_) {
+        let (name, used) = active_model(m.monitor.title, s)
+        let words = if used is .Some(u) { "$name $u%" } else { "" }
+        let full = (used ?? 0) >= 90
+        out.push(Item { key: "usage", icon: "gauge", text: words, color: if full { l.error } else { l.text } })
+    }
+    if s.vpn is .Some(up) {
+        out.push(Item { key: "vpn", icon: if up { "gate-full" } else { "gate" }, text: "", color: if up { l.text } else { l.muted } })
+    }
+    if s.updates > 0 { out.push(Item { key: "updates", icon: "update", text: "", color: l.text }) }
+    out.push(Item { key: "notes", icon: if s.notes > 0 { "bell-full" } else { "bell" }, text: "", color: l.text })
+    out
+}
+
+const INNER: f32 = SPACE  // between an icon and its text
+const DOT: f32 = 7.0
+const PILL: f32 = 18.0   // the dot of the active workspace
+const BETWEEN: f32 = 14.0
+
+/// A key of the bar: gray under the pointer, and for as long as its panel is open.
+fn key_plate(l: Look, open: bool, mut v: ui.View<Msg>) -> ui.StyleId {
+    v.style(ui.Style { radius: KEY / 2.0, bg: if open { .Some(l.text.with_alpha(BAR_PICKED)) } else { .None }, hover_bg: .Some(l.text.with_alpha(if open { BAR_PICKED } else { BAR_HOVER })), pressed_opacity: .Some(0.6), animate: true })
+}
+
+fn space_button(s: Space, l: Look, mut v: ui.View<Msg>) {
+    let color = if s.active { l.text } else if s.windows > 0 { l.text.with_alpha(0.5) } else { l.text.with_alpha(0.25) }
+    let dot = v.style(ui.Style { bg: .Some(color), hover_bg: .Some(l.text), radius: DOT / 2.0, inherit_hover: true })
+    // the pill grows into the new workspace and overshoots a little
+    let wide = v.spring("wide${s.id}", if s.active { PILL } else { DOT }, ui.motion.POP)
+    v.row("ws${s.id}", ui.Box { w: .Fixed(wide + BETWEEN), h: .Fixed(CONTROL), align: .Center, justify: .Center }) { mut v =>
+        v.on_click(.Go { id: s.id })
+        v.row("dot", ui.Box { w: .Fixed(wide), h: .Fixed(DOT), style: dot }) { mut _v => }
+    }
+}
+
+fn item_view(i: Item, l: Look, art: Vec<ui.ImageId>, art_pt: f32, open: bool, mut v: ui.View<Msg>) {
+    let words = v.style(ui.Style { color: .Some(i.color), font: strip_font() })
+    let plate = key_plate(l, open, mut v)
+    let bare = i.text.is_empty()     // an icon alone gets a key as wide as every other
+    let sound = i.key == "sound"
+    let net = i.key == "net"
+    let devices = i.key == "bluetooth"
+    let tap: Option<Msg> = if i.key == "player" { .Some(.Player) } else if i.key == "usage" { .Some(.Usage) } else if i.key == "vpn" { .Some(.VpnWindow) } else if i.key == "notes" { .Some(.Notes) } else if i.key == "updates" { .Some(.Update) } else if i.key == "film" { .Some(.Film) } else if i.key == "tray" { .Some(.Tray) } else { .None }
+    v.row(i.key, ui.Box { w: if bare { .Fixed(CONTROL) } else { .Hug }, h: .Fixed(KEY), gap: INNER, align: .Center, justify: .Center, pad: ui.Insets.xy(if bare { 0.0 } else { 10.0 }, 0.0), style: plate }) { mut v =>
+        if sound { v.on_click(.Volume) }
+        if net { v.on_click(.Network) }
+        if devices { v.on_click(.Devices) }
+        if tap is .Some(t) { v.on_click(t) }
+        if !i.icon.is_empty() {
+            let at = art_at(i.icon, i.color, l)
+            if at is .Some(n) && n < art.len() { v.image("icon", ui.Size { w: art_pt, h: art_pt }, art[n]) }
+            else { draw_icon(mut v, "icon", i.icon, ICON, i.color) }
+        }
+        if !i.text.is_empty() { v.text("text", i.text, words) }
+    }
+    if sound {
+        v.on_input() { move e =>
+            match e.kind {
+                .Wheel { dy, precise, .. } => if dy == 0.0 { ui.Reply.Take } else { ui.Reply.Send(Msg.VolumeStep { up: dy < 0.0, fine: precise }) }
+                _ => .Pass
+            }
+        }
+    }
+}
+
+const LIGHT_UP: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 0.18, bounce: 0.0 }, exit: ui.motion.Spring { duration: 0.18, bounce: 0.0 } }
+const FADE: ui.motion.Token = ui.motion.Token { enter: ui.motion.Spring { duration: 1.4, bounce: 0.0 }, exit: ui.motion.Spring { duration: 1.4, bounce: 0.0 } }
+
+pub fn draw_bar(m: Model, mut v: ui.View<Msg>) {
+    let narrow = v.width() < 1600.0
+    let l = m.look
+    let right = items(m)
+    let logo_plate = key_plate(l, m.open == "logo", mut v)
+    let clock_plate = key_plate(l, m.open == "clock", mut v)
+    let strip = v.style(ui.Style { bg: .Some(l.surface), radius: ROUND, border: .Some(l.text.with_alpha(BAR_HAIR)), border_w: LINE })
+    // the app's name lights up while you work in it, and fades a while after
+    let busy = m.monitor.focused && m.status.active
+    let lit = std.num.clamp(v.spring("busy", if busy { 1.0 } else { 0.0 }, if busy { LIGHT_UP } else { FADE }), 0.0, 1.0)
+    let title = v.style(ui.Style { color: .Some(l.text.with_alpha(0.38 + 0.62 * lit)), font: strip_font(), text_align: .Some(.Left) })
+    let date = v.style(ui.Style { color: .Some(l.muted), font: strip_font() })
+    let time = v.style(ui.Style { color: .Some(l.text), font: strip_font() })
+    v.col("bar", ui.Box { h: .Fixed(HEIGHT), pad: ui.Insets { left: EDGE, top: TOP, right: EDGE, bottom: 0.0, specified: true } }) { mut v =>
+        v.row("plate", ui.Box { h: .Fixed(STRIP), align: .Center, pad: ui.Insets.xy(PAD, 0.0), style: strip }) { mut v =>
+            v.row("left", ui.Box { w: .Fill, align: .Center, justify: .Start }) { mut v =>
+                v.row("box", ui.Box { w: .Hug, h: .Fixed(STRIP), align: .Center }) { mut v =>
+                    v.row("logo", ui.Box { w: .Fixed(CONTROL), h: .Fixed(KEY), align: .Center, justify: .Center, style: logo_plate }) { mut v =>
+                        v.on_click(.Menu)
+                        draw_icon(mut v, "icon", "arch", ICON, l.text)
+                    }
+                    v.row("space", ui.Box { w: .Fixed(HALF), h: .Fixed(1.0) }) { mut _v => }
+                    for s in m.monitor.spaces { space_button(s, l, mut v) }
+                    if !m.monitor.title.is_empty() {
+                        v.row("after", ui.Box { w: .Fixed(GAP), h: .Fixed(1.0) }) { mut _v => }
+                        v.text("title", short(m.monitor.title, 24), title)
+                    }
+                }
+            }
+            v.row("clock", ui.Box { w: .Hug, h: .Fixed(KEY), gap: 8.0, align: .Center, pad: ui.Insets.xy(INSET, 0.0), style: clock_plate }) { mut v =>
+                v.on_click(.Calendar)
+                v.text("date", m.clock.date, date)
+                v.text("text", m.clock.time, time)
+            }
+            v.row("right", ui.Box { w: .Fill, align: .Center, justify: .End }) { mut v =>
+                v.row("box", ui.Box { w: .Hug, h: .Fixed(STRIP), gap: 2.0, align: .Center }) { mut v =>
+                    for i in in_order(extras(m, narrow), right) { item_view(i, l, m.art, m.art_pt, m.open == i.key, mut v) }
+                }
+            }
+        }
+    }
+}

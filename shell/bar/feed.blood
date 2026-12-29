@@ -1,0 +1,90 @@
+/// What `pactl -f json` and `scripts/ai-usage` write down, read here instead of by `jq`.
+namespace bar
+
+@derive(std.Json)
+struct RawVolume { value_percent: str = "0%" }
+@derive(std.Json)
+struct RawInput { index: u64, mute: bool = false, volume: std.Map<str, RawVolume>, properties: std.Map<str, str> }
+@derive(std.Json)
+struct RawSource { index: u64, name: str = "" }
+@derive(std.Json)
+struct RawOutput { source: u64 = 0, corked: bool = false, resample_method: str = "", properties: std.Map<str, str> }
+@derive(std.Json)
+struct RawLimit { title: str = "", used: f64 = 0.0, resets_at: u64 = 0, updated: u64 = 0 }
+
+/// The apps that play, from `pactl -f json list sink-inputs`.
+pub fn streams_of(json: str) -> Vec<Stream> {
+    let raw = std.json.decode<Vec<RawInput>>(json) catch { std.json.Bad { .. } => return [] }
+    let out: Vec<Stream> = []
+    for i in 0..raw.len() {
+        let percent: u64 = 0
+        for key in raw[i].volume.keys_view() {
+            if raw[i].volume.get_view(key) is .Some(v) { percent = whole_big(v.value_percent.split("%")[0].trim().clone()); break }
+        }
+        let name = raw[i].properties.lookup("application.name") ?? raw[i].properties.lookup("media.name") ?? "App"
+        out.push(Stream { id: raw[i].index, percent: percent, name: name, muted: raw[i].mute })
+    }
+    out
+}
+
+/// The apps that listen to a microphone, from the sources and source outputs of `pactl -f json`.
+/// What records a speaker's monitor or only meters the level does not count.
+pub fn listeners(sources: str, outputs: str) -> str {
+    let known = std.json.decode<Vec<RawSource>>(sources) catch { std.json.Bad { .. } => return "" }
+    let raw = std.json.decode<Vec<RawOutput>>(outputs) catch { std.json.Bad { .. } => return "" }
+    let monitors: Vec<u64> = []
+    for s in known { if s.name.ends_with(".monitor") { monitors.push(s.index) } }
+    let names: Vec<str> = []
+    for i in 0..raw.len() {
+        if raw[i].corked || raw[i].resample_method == "peaks" || monitors.contains(raw[i].source) { continue }
+        let name = raw[i].properties.lookup("application.name") ?? raw[i].properties.lookup("application.process.binary") ?? "App"
+        if !names.contains(name) { names.push(name) }
+    }
+    std.text.join(names, ", ")
+}
+
+/// The limits that still count at `now` (seconds since 1970): Claude first.
+pub fn limits_of(json: str, now: u64) -> Vec<Limit> {
+    let out: Vec<Limit> = []
+    let all = std.json.decode<std.Map<str, std.Map<str, RawLimit>>>(json) catch { std.json.Bad { .. } => return out }
+    for (key, tool) in [("claude", "Claude"), ("codex", "Codex"), ("antigravity", "Antigravity")] {
+        let .Some(limits) = all.get_view(key) else { continue }
+        for name in limits.keys_view() {
+            let .Some(l) = limits.get_view(name) else { continue }
+            let .Some(used) = used_now(l, now) else { continue }
+            out.push(Limit { tool: tool.clone(), title: l.title.clone(), used: used, left: if l.resets_at > now { l.resets_at - now } else { 0 }, ago: if l.updated == 0 { std.u64.MAX } else if now > l.updated { (now - l.updated) / 60 } else { 0 } })
+        }
+    }
+    out
+}
+
+/// The percent used at `now`. A window that has ended is empty again; none for a tool that was not seen for long.
+fn used_now(l: RawLimit, now: u64) -> Option<u64> {
+    if l.resets_at > now { return .Some((std.num.max(l.used, 0.0) + 0.5).to_u64()) }
+    if l.updated + 8 * 86400 > now && l.updated > 0 { .Some(0) } else { .None }
+}
+
+/// The one limit of each tool that the bar shows: the five hours, or what comes closest.
+pub fn bar_limits(json: str, now: u64) -> (Option<u64>, Option<u64>, Option<u64>) {
+    let all = std.json.decode<std.Map<str, std.Map<str, RawLimit>>>(json) catch { std.json.Bad { .. } => return (.None, .None, .None) }
+    (limit_at(all, "claude", "five_hour", now), limit_at(all, "codex", "primary", now), limit_at(all, "antigravity", "gemini-5h", now))
+}
+
+fn limit_at(all: std.Map<str, std.Map<str, RawLimit>>, tool: str, name: str, now: u64) -> Option<u64> {
+    let .Some(limits) = all.get_view(tool) else { return .None }
+    let .Some(l) = limits.get_view(name) else { return .None }
+    used_now(l, now)
+}
+
+/// Seconds since 1970: when the machine started, and how long it has run since.
+fn seconds_now() -> u64 needs { std.sys.Fs } { since_1970(small("/proc/stat"), small("/proc/uptime")) }
+
+pub fn since_1970(stat: str, uptime: str) -> u64 {
+    let started: u64 = 0
+    for line in stat.lines() {
+        if line.starts_with("btime ") { started = whole_big(line.split(" ")[1].clone()) }
+    }
+    started + whole_big(uptime.split(" ")[0].clone())
+}
+
+fn limits_file() -> str needs { std.sys.Env, std.sys.Fs } { small(home(".local/state/rice/ai-limits.json")) }

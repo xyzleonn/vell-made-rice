@@ -1,0 +1,474 @@
+/// The task manager: which app uses what, and what may be ended. No windows and no processes in here.
+namespace bar
+
+/// One process. `memory` and `video` are bytes, `cpu` is tenths of a percent of the whole machine, `gpu` percent.
+@derive(Eq)
+pub struct Proc { pid: u64, parent: u64, start: u64, uid: u64, ticks: u64, memory: u64, service: bool, comm: str, name: str, cpu: u64 = 0, gpu: u64 = 0, video: u64 = 0 }
+
+/// A window and the process it belongs to.
+@derive(Eq)
+pub struct Frame { pid: u64, address: str, class: str }
+
+/// One reading of the machine.
+pub struct Sample { me: u64, idle: u64, total: u64, ram_used: u64, ram_total: u64, gpu: Option<u64>, procs: Vec<Proc>, frames: Vec<Frame> }
+
+/// An app: all its processes. Those of the system are one `Crowd` that is `kept`: it cannot be ended.
+@derive(Eq)
+pub struct Crowd { key: str, name: str, icon: str, kept: bool, members: Vec<Proc>, windows: Vec<str>, cpu: u64, memory: u64, gpu: u64, video: u64 }
+
+const PAGE: u64 = 4096
+const SYSTEM: str = "system"
+
+/// The desktop itself. Without a window of its own, none of these can be ended.
+const KEPT: Vec<str> = ["Hyprland", "start-hyprland", "Xwayland", "rice-shell", "blood-shell", "systemd", "(sd-pam)", "dbus-daemon", "dbus-broker", "dbus-broker-lau", "pipewire", "pipewire-pulse", "wireplumber", "mako", "hypridle", "hyprlock", "hyprsunset", "wl-paste"]
+
+fn is_kept(comm: str) -> bool { for k in KEPT { if k == comm { break true } } else { false } }
+
+/// `/proc/PID/stat`. The name stands in brackets and may hold some itself. None for one that has ended.
+pub fn parse_stat(text: str) -> Option<Proc> {
+    let open = text.find(" (") catch { NotFound { .. } => return .None }
+    let shut: u64 = 0
+    for i in 0..text.len() { if text.byte(i) == ')' { shut = i } }
+    if shut < open + 2 || shut + 2 > text.len() { return .None }
+    let f = text[shut + 1..text.len()].trim().split(" ")
+    if f.len() < 22 || f[0] == "Z" || f[0] == "X" { return .None }
+    let comm = text[open + 2..shut].clone()
+    .Some(Proc { pid: whole_big(text[0..open].clone()), parent: whole_big(f[1].clone()), start: whole_big(f[19].clone()), uid: 0, ticks: whole_big(f[11].clone()) + whole_big(f[12].clone()), memory: whole_big(f[21].clone()) * PAGE, service: false, comm: comm.clone(), name: comm })
+}
+
+/// The bytes of `  250 kB`.
+fn of_kilobytes(text: str) -> u64 {
+    let first = text.trim().split(" ")[0].clone()
+    whole_big(first) * 1024
+}
+
+/// The share of a process in the memory, from `/proc/PID/smaps_rollup`.
+pub fn parse_pss(text: str) -> Option<u64> {
+    for l in text.lines() { if l.starts_with("Pss:") { return .Some(of_kilobytes(l[4..l.len()].clone())) } }
+    .None
+}
+
+fn base_of(path: str) -> str {
+    let last = ""
+    for part in path.split("/") { if !part.is_empty() { last = part.clone() } }
+    last
+}
+
+/// Names that say nothing about the program.
+fn says_nothing(name: str) -> bool { for n in ["app", "index", "main", "cli", "__main__", "bin", "dist"] { if n == name { break true } } else { false } }
+
+/// What runs scripts is called like the script. The system cuts names off after 15 letters.
+pub fn proc_name(comm: str, args: Vec<str>) -> str {
+    if args.is_empty() { return comm.clone() }
+    let first = base_of(args[0])
+    let runs = comm.starts_with("python") || comm.starts_with("electron") || for n in ["node", "MainThread", "node-MainThread", "bun", "deno", "perl", "ruby", "bash", "sh"] { if n == comm { break true } } else { false }
+    if runs {
+        for i in 1..args.len() {
+            let a = args[i].clone()
+            if a.starts_with("-") { continue }
+            if a.contains(" ") || !a.contains("/") { break }
+            let name = ""
+            for part in a.split("/") {
+                let word = part.clone()
+                for end in [".py", ".js", ".mjs", ".cjs", ".sh", ".asar"] { if word.ends_with(end) { word = word[0..word.len() - end.len()].clone() } }
+                if !word.is_empty() && !says_nothing(word) { name = word }
+            }
+            if !name.is_empty() { return name }
+            break
+        }
+        return if first.is_empty() || comm != "MainThread" { comm.clone() } else { first }
+    }
+    if comm.len() == 15 && first.starts_with(comm) { first } else { comm.clone() }
+}
+
+/// `nvidia-smi pmon -c 1 -s um`: process, percent of the card and MB of its memory.
+pub fn parse_pmon(text: str) -> Vec<(u64, u64, u64)> {
+    let out: Vec<(u64, u64, u64)> = []
+    let heads: Vec<str> = []
+    for l in text.lines() {
+        let words: Vec<str> = []
+        for w in l.split(" ") { if !w.trim().is_empty() && w != "#" { words.push(w.trim().clone()) } }
+        if l.starts_with("#") { if heads.is_empty() { heads = words }; continue }
+        let pid: u64 = 0
+        let busy: u64 = 0
+        let held: u64 = 0
+        for i in 0..std.num.min(heads.len(), words.len()) {
+            if heads[i] == "pid" { pid = whole_big(words[i].clone()) }
+            if heads[i] == "sm" { busy = whole_big(words[i].clone()) }
+            if heads[i] == "fb" { held = whole_big(words[i].clone()) }
+        }
+        if pid > 0 { out.push((pid, busy, held)) }
+    }
+    out
+}
+
+/// What `rice-shell load` prints. None if it broke off.
+pub fn read_sample(text: str) -> Option<Sample> {
+    let s = Sample { me: 0, idle: 0, total: 0, ram_used: 0, ram_total: 0, gpu: .None, procs: [], frames: [] }
+    let at: Map<u64, u64> = Map.new()
+    let whole = false
+    for l in text.lines() {
+        let f = l.split("\t")
+        if f[0] == "end" { whole = true; break }
+        if f[0] == "p" && f.len() == 10 {
+            let pid = whole_big(f[1].clone())
+            at.insert(pid, s.procs.len())
+            s.procs.push(Proc { pid: pid, parent: whole_big(f[2].clone()), start: whole_big(f[3].clone()), uid: whole_big(f[4].clone()), ticks: whole_big(f[5].clone()), memory: whole_big(f[6].clone()), service: f[7] == "1", comm: f[8].clone(), name: f[9].clone() })
+        } else if f[0] == "g" && f.len() == 4 {
+            if at.lookup(whole_big(f[1].clone())) is .Some(i) { s.procs[i].gpu += whole_big(f[2].clone()); s.procs[i].video += whole_big(f[3].clone()) * 1048576 }
+        } else if f[0] == "w" && f.len() == 4 {
+            s.frames.push(Frame { pid: whole_big(f[1].clone()), address: f[2].clone(), class: f[3].clone() })
+        } else if f[0] == "me" && f.len() == 2 { s.me = whole_big(f[1].clone()) } else if f[0] == "gpu" && f.len() == 2 { s.gpu = .Some(whole_big(f[1].clone())) } else if f[0] == "cpu" && f.len() == 3 {
+            s.idle = whole_big(f[1].clone())
+            s.total = whole_big(f[2].clone())
+        } else if f[0] == "ram" && f.len() == 3 {
+            s.ram_used = whole_big(f[1].clone())
+            s.ram_total = whole_big(f[2].clone())
+        }
+    }
+    if whole { .Some(s) } else { .None }
+}
+
+fn known_app(apps: Vec<App>, word: str) -> Option<App> {
+    let low = std.text.lower(word)
+    for a in apps { if std.text.lower(a.class) == low { return .Some(a.clone()) } }
+    for a in apps { if std.text.lower(a.id) == low { return .Some(a.clone()) } }
+    .None
+}
+
+/// A process belongs to the nearest window above it, otherwise to the topmost program below the desktop.
+/// Control groups are no help: Hyprland and what it has started share one.
+pub fn crowds_of(s: Sample, apps: Vec<App>) -> Vec<Crowd> {
+    let at: Map<u64, u64> = Map.new()
+    for i in 0..s.procs.len() { at.insert(s.procs[i].pid, i) }
+    let panes: Map<u64, str> = Map.new()
+    for f in s.frames { if f.pid > 0 { panes.insert(f.pid, f.class.clone()) } }
+    // what has started the desktop would take it along
+    let above: Set<u64> = Set.new()
+    for p in s.procs {
+        if p.comm != "Hyprland" { continue }
+        let up = p.parent
+        for _ in 0..64u64 {
+            let .Some(i) = at.lookup(up) else { break }
+            let _ = above.insert(up)
+            up = s.procs[i].parent
+        }
+    }
+    let out: Vec<Crowd> = []
+    let place: Map<str, u64> = Map.new()
+    for p in s.procs {
+        let kept = p.uid != s.me
+        let class = ""
+        let top = p.clone()
+        let now = p.clone()
+        for step in 0..64u64 {
+            if kept || now.uid != s.me { break }
+            if panes.lookup(now.pid) is .Some(c) { class = if c.is_empty() { now.name.clone() } else { c }; break }
+            if is_kept(now.comm) || above.contains(now.pid) {
+                // the shell's helpers are a part of it; what it starts for you leaves its tree
+                if step == 0 || now.comm == "rice-shell" { kept = true }
+                break
+            }
+            top = now.clone()
+            let .Some(i) = at.lookup(now.parent) else { break }
+            now = s.procs[i].clone()
+        }
+        if class.is_empty() && top.service { kept = true }
+        let name = "System"
+        let icon = ""
+        if !kept {
+            let word = if class.is_empty() { top.name.clone() } else { class.clone() }
+            let app = known_app(apps, word)
+            name = if app is .Some(a) { plain_name(a.name) } else if class.is_empty() { word.clone() } else { app_name(apps, word) }
+            icon = if app is .Some(a) { a.icon.clone() } else { word }
+        }
+        let key = if kept { SYSTEM } else { "app:${std.text.lower(name)}" }
+        let i = place.lookup(key) ?? out.len()
+        if i == out.len() {
+            place.insert(key.clone(), i)
+            out.push(Crowd { key: key, name: name, icon: icon, kept: kept, members: [], windows: [], cpu: 0, memory: 0, gpu: 0, video: 0 })
+        }
+        out[i].cpu += p.cpu
+        out[i].memory += p.memory
+        out[i].gpu += p.gpu
+        out[i].video += p.video
+        if !kept { for f in s.frames { if f.pid == p.pid { out[i].windows.push(f.address.clone()) } } }
+        out[i].members.push(p.clone())
+    }
+    out
+}
+
+fn proc_key(p: Proc) -> str { "${p.pid}:${p.start}" }
+
+/// The windows to close, or the processes to signal.
+@derive(Eq, Show)
+pub struct Aim { windows: Vec<str>, pids: Vec<u64> }
+
+/// What ending `key` means: an app, or one process by its number and when it began. None if it is gone or kept.
+pub fn aim(all: Vec<Crowd>, key: str, force: bool) -> Option<Aim> {
+    for c in all {
+        if c.kept { continue }
+        if c.key == key {
+            if !force && !c.windows.is_empty() { return .Some(Aim { windows: c.windows.clone(), pids: [] }) }
+            let pids: Vec<u64> = []
+            for m in c.members {
+                let inside = for o in c.members { if o.pid == m.parent { break true } } else { false }
+                // a program that is asked to end takes care of its own ones
+                if force || !inside { pids.push(m.pid) }
+            }
+            return .Some(Aim { windows: [], pids: pids })
+        }
+        for m in c.members { if proc_key(m) == key { return .Some(Aim { windows: [], pids: [m.pid] }) } }
+    }
+    .None
+}
+
+// the panel
+
+@derive(Copy, Eq)
+pub enum Column { Name, Cpu, Memory, Gpu, Video }
+
+/// A row: an app, or with `inner` one process of the app above.
+@derive(Eq)
+pub struct TaskRow { key: str, name: str, icon: str, inner: bool, kept: bool, count: u64, cpu: u64, memory: u64, gpu: u64, video: u64 }
+
+@derive(Eq)
+pub struct Ending { key: str, name: str, force: bool }
+
+@derive(Eq)
+pub enum TaskKey {
+    Begin
+    Typed { text: str }
+    Up
+    Down
+    PageUp
+    PageDown
+    Enter                  // shows the processes of what is chosen
+    Escape
+    Pick { key: str }
+    Open { key: str }
+    Sort { by: Column }
+    Quit
+    Force
+    Wheel { by: f32 }
+    Nothing
+}
+
+/// How long "Really?" waits for the second click, and how soon that may come: a double click is one.
+const TASK_ARMED: u64 = 4_000_000_000
+const TASK_TWICE: u64 = 400_000_000
+const TASK_ROW: f32 = 40.0
+
+pub struct Tasks {
+    look: Look
+    apps: Vec<App>
+    all: Vec<Crowd>
+    before: Map<str, u64>        // the ticks of the last reading
+    before_total: u64
+    before_idle: u64
+    loaded: bool
+    measured: bool               // two readings are there, so CPU use is known
+    cpu: u64                     // of the whole machine, percent
+    gpu: Option<u64>
+    ram_used: u64
+    ram_total: u64
+    q: str
+    sort: Column
+    open: Set<str>
+    list: Vec<TaskRow>
+    chosen: str
+    top: u64
+    height: f32
+    rolled: f32
+    armed: bool
+    armed_at: u64
+    told: str                    // what became of the last order
+    told_at: u64
+    now: u64
+    todo: Vec<Ending>
+    closing: bool
+    icons: Map<str, ui.ImageId>
+    begun: bool
+    blink: ui.FieldBlink
+}
+
+pub fn Tasks.new(look: Look, apps: Vec<App>) -> Tasks {
+    Tasks {
+        look: look, apps: apps.clone(), all: [], before: Map.new(), before_total: 0, before_idle: 0, loaded: false, measured: false, cpu: 0, gpu: .None, ram_used: 0, ram_total: 0
+        q: "", sort: .Cpu, open: Set.new(), list: [], chosen: "", top: 0, height: 1080.0, rolled: 0.0, armed: false, armed_at: 0, told: "", told_at: 0, now: 0, todo: [], closing: false
+        icons: Map.new(), begun: false, blink: ui.FieldBlink {}
+    }
+}
+
+/// Takes in what `rice-shell load` has printed.
+pub fn Tasks.take(mut t: Tasks, text: str) {
+    let .Some(s) = read_sample(text) else { return }
+    let passed = if s.total > t.before_total { s.total - t.before_total } else { 0 }
+    let compare = t.loaded && passed > 0
+    let ticks: Map<str, u64> = Map.new()
+    for p in mut s.procs {
+        let key = proc_key(p)
+        if compare { if t.before.lookup(key) is .Some(old) { if p.ticks > old { p.cpu = std.num.min((p.ticks - old) * 1000 / passed, 1000) } } }
+        ticks.insert(key, p.ticks)
+    }
+    if compare {
+        let idle = if s.idle > t.before_idle { std.num.min(s.idle - t.before_idle, passed) } else { 0 }
+        t.cpu = (passed - idle) * 100 / passed
+        t.measured = true
+    }
+    t.before = ticks
+    t.before_total = s.total
+    t.before_idle = s.idle
+    t.gpu = s.gpu
+    t.ram_used = s.ram_used
+    t.ram_total = s.ram_total
+    t.all = crowds_of(s, t.apps)
+    t.loaded = true
+    t.arrange()
+}
+
+fn sort_lines(mut list: Vec<TaskRow>, by: Column) {
+    let most = std.u64.MAX
+    std.sort.sort_by_key(mut list) { l =>
+        let first = match by { .Name => 0u64, .Cpu => most - l.cpu, .Memory => most - l.memory, .Gpu => most - l.gpu, .Video => most - l.video }
+        (first, if by == .Name { 0u64 } else { most - l.memory }, std.text.lower(l.name), l.key.clone())
+    }
+}
+
+/// Builds the rows anew. What is chosen stays so for as long as it is there.
+fn Tasks.arrange(mut t: Tasks) {
+    let words: Vec<str> = []
+    for w in std.text.lower(t.q.trim().clone()).split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+    let heads: Vec<TaskRow> = []
+    for c in t.all {
+        let text = std.text.lower(c.name)
+        for m in c.members { text.push(" "); text.push(std.text.lower(m.name)) }
+        let fits = for w in words { if !text.contains(w) { break false } } else { true }
+        if fits { heads.push(TaskRow { key: c.key.clone(), name: c.name.clone(), icon: c.icon.clone(), inner: false, kept: c.kept, count: c.members.len(), cpu: c.cpu, memory: c.memory, gpu: c.gpu, video: c.video }) }
+    }
+    sort_lines(mut heads, t.sort)
+    let out: Vec<TaskRow> = []
+    for h in heads {
+        out.push(h.clone())
+        if !t.open.contains(h.key) { continue }
+        for c in t.all {
+            if c.key != h.key { continue }
+            let inner: Vec<TaskRow> = []
+            for m in c.members { inner.push(TaskRow { key: proc_key(m), name: m.name.clone(), icon: "", inner: true, kept: c.kept, count: 1, cpu: m.cpu, memory: m.memory, gpu: m.gpu, video: m.video }) }
+            sort_lines(mut inner, t.sort)
+            for l in inner { out.push(l.clone()) }
+        }
+    }
+    t.list = out
+    if t.at() is .None { t.chosen = ""; t.armed = false }
+    t.clamp_top()
+}
+
+/// The row that is chosen.
+pub fn Tasks.at(t: Tasks) -> Option<u64> {
+    for i in 0..t.list.len() { if t.list[i].key == t.chosen { return .Some(i) } }
+    .None
+}
+
+pub fn Tasks.above(t: Tasks) -> f32 { if t.height < 700.0 { t.height / 12.0 } else { t.height / 6.0 } }
+
+/// How many rows are in view: the field, the headings and the bar below leave this much.
+pub fn Tasks.shown(t: Tasks) -> u64 {
+    let room = t.height - t.above() - FIELD_H - 2.0 * SPACE - 28.0 - 52.0 - INSET
+    let n: u64 = 1
+    while n < 11 && (n + 1).to_f32() * TASK_ROW <= room { n += 1 }
+    n
+}
+
+pub fn Tasks.set_height(mut t: Tasks, height: f32) -> bool {
+    if height == t.height || height <= 0.0 { return false }
+    t.height = height
+    t.clamp_top()
+    true
+}
+
+fn Tasks.clamp_top(mut t: Tasks) {
+    let shown = t.shown()
+    if t.list.len() <= shown { t.top = 0 } else if t.top > t.list.len() - shown { t.top = t.list.len() - shown }
+}
+
+fn Tasks.choose(mut t: Tasks, at: u64) {
+    if at >= t.list.len() { return }
+    if t.list[at].key != t.chosen { t.armed = false; t.told = "" }
+    t.chosen = t.list[at].key.clone()
+    let shown = t.shown()
+    if at < t.top { t.top = at }
+    if at >= t.top + shown { t.top = at + 1 - shown }
+    t.clamp_top()
+}
+
+fn Tasks.toggle_open(mut t: Tasks, key: str) {
+    if key.is_empty() { return }
+    let crowd = for c in t.all { if c.key == key { break true } } else { false }
+    if !crowd { return }
+    if t.open.contains(key) { let _ = t.open.remove(key) } else { let _ = t.open.insert(key.clone()) }
+    t.arrange()
+}
+
+fn Tasks.finish(mut t: Tasks, force: bool) {
+    let .Some(i) = t.at() else { return }
+    let l = t.list[i].clone()
+    if l.kept { return }
+    t.armed = false
+    t.told = if force { "Ending ${short(l.name, 24)} …" } else { "Asked ${short(l.name, 24)} to quit" }
+    t.told_at = t.now
+    t.todo.push(Ending { key: l.key.clone(), name: l.name.clone(), force: force })
+}
+
+/// Time passes. True if something has to be drawn again.
+pub fn Tasks.tick(mut t: Tasks, now: u64) -> bool {
+    t.now = now
+    let changed = false
+    if t.armed && now - t.armed_at > TASK_ARMED { t.armed = false; changed = true }
+    if !t.told.is_empty() && now - t.told_at > TASK_ARMED { t.told = ""; changed = true }
+    changed
+}
+
+pub fn Tasks.press(mut t: Tasks, key: TaskKey) {
+    let n = t.list.len()
+    let shown = t.shown()
+    match key {
+        .Typed { text } => { if text != t.q { t.q = text.clone(); t.top = 0; t.armed = false; t.arrange() } }
+        .Up => { if n > 0 { t.choose(if t.at() is .Some(i) { if i == 0 { n - 1 } else { i - 1 } } else { n - 1 }) } }
+        .Down => { if n > 0 { t.choose(if t.at() is .Some(i) { if i + 1 >= n { 0 } else { i + 1 } } else { 0 }) } }
+        .PageUp => { if n > 0 { let i = t.at() ?? 0; t.choose(if i < shown { 0 } else { i - shown }) } }
+        .PageDown => { if n > 0 { t.choose(std.num.min((t.at() ?? 0) + shown, n - 1)) } }
+        .Enter => t.toggle_open(t.chosen.clone())
+        .Pick { key: which } => { for i in 0..n { if t.list[i].key == which { t.choose(i); break } } }
+        .Open { key: which } => t.toggle_open(which)
+        .Sort { by } => { t.sort = by; t.top = 0; t.arrange() }
+        .Quit => t.finish(false)
+        .Force => {
+            let .Some(i) = t.at() else { return }
+            if t.list[i].kept { return }
+            if !t.armed || t.now - t.armed_at > TASK_ARMED { t.armed = true; t.armed_at = t.now; return }
+            if t.now - t.armed_at < TASK_TWICE { return }
+            t.finish(true)
+        }
+        .Wheel { by } => {
+            t.rolled += by
+            while t.rolled >= TASK_ROW { t.rolled -= TASK_ROW; if t.top + shown < n { t.top += 1 } }
+            while t.rolled <= -TASK_ROW { t.rolled += TASK_ROW; if t.top > 0 { t.top -= 1 } }
+        }
+        .Escape => t.closing = true
+        .Begin => t.begun = true
+        .Nothing => ()
+    }
+}
+
+/// Tenths of a percent.
+pub fn percent_text(tenths: u64) -> str {
+    if tenths == 0 || tenths >= 100 { return "${(tenths + 5) / 10} %" }
+    "${tenths / 10}.${tenths % 10} %"
+}
+
+pub fn memory_text(bytes: u64) -> str {
+    if bytes == 0 { return "–" }
+    if bytes >= 1_000_000_000 { return "${gigabytes(bytes)} GB" }
+    "${std.num.max(bytes / 1_000_000, 1)} MB"
+}

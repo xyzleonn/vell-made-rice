@@ -1,0 +1,110 @@
+/// The settings taken over from the old window: what each one is called, what it can be and
+/// what has to run so that it takes effect. All of them live in ~/.config/rice/settings.json.
+namespace bar
+
+/// `values` are JSON as it goes into the file. `then` is "reload" for Hyprland, the name of a
+/// script in hypr/scripts, or nothing where whoever uses the setting reads the file itself.
+@derive(Eq)
+pub struct Opt { page: Page, section: str, key: str, title: str, values: Vec<str>, labels: Vec<str>, then: str, fallback: str }
+
+fn pick(page: Page, section: str, key: str, title: str, values: Vec<str>, labels: Vec<str>, then: str, fallback: str) -> Opt {
+    Opt { page: page, section: section.clone(), key: key.clone(), title: title.clone(), values: values.clone(), labels: labels.clone(), then: then.clone(), fallback: fallback.clone() }
+}
+
+fn flip(page: Page, section: str, key: str, title: str, then: str, on: bool) -> Opt {
+    pick(page, section, key, title, ["false", "true"], ["Off", "On"], then, if on { "true" } else { "false" })
+}
+
+/// Numbers, each with its unit; `none` is the word for zero.
+fn num_opt(page: Page, section: str, key: str, title: str, numbers: Vec<u64>, unit: str, none: str, then: str, fallback: u64) -> Opt {
+    let values: Vec<str> = []
+    let labels: Vec<str> = []
+    for n in numbers {
+        values.push("$n")
+        labels.push(if n == 0 && !none.is_empty() { none.clone() } else { "$n$unit" })
+    }
+    pick(page, section, key, title, values, labels, then, "$fallback")
+}
+
+pub fn options() -> Vec<Opt> {
+    [
+        num_opt(.Look, "Windows", "rounding", "Round corners", [0, 4, 6, 8, 10, 12, 16, 20], " px", "off", "reload", 10)
+        num_opt(.Look, "Windows", "gaps", "Gaps between windows", [0, 3, 5, 8, 10, 15, 20], " px", "none", "reload", 5)
+        num_opt(.Look, "Windows", "border", "Window border", [0, 1, 2, 3, 4], " px", "none", "reload", 1)
+        num_opt(.Look, "Windows", "dimInactive", "Dim the other windows", [0, 10, 20, 30, 40, 50], " %", "off", "reload", 0)
+        pick(.Look, "Windows", "windowShadow", "Shadow", ["\"off\"", "\"soft\"", "\"strong\""], ["Off", "Soft", "Strong"], "reload", "\"off\"")
+        num_opt(.Look, "Glass", "opacity", "Opacity of glass windows", [0, 25, 50, 65, 75, 85, 100], " %", "", "reload", 65)
+        flip(.Look, "Glass", "blur", "Blur behind them", "reload", true)
+        flip(.Look, "Motion", "animations", "Animations", "reload", true)
+        num_opt(.Look, "Motion", "animSpeed", "Animation speed", [50, 80, 100, 130, 160, 200], " %", "", "reload", 100)
+        pick(.Input, "Keyboard", "layout", "Layout", ["\"us\"", "\"de\"", "\"gb\"", "\"fr\""], ["US", "German", "British", "French"], "reload", "\"us\"")
+        num_opt(.Input, "Keyboard", "repeatDelay", "Wait before a held key repeats", [150, 200, 250, 300, 400, 500, 600], " ms", "", "reload", 250)
+        num_opt(.Input, "Keyboard", "repeatRate", "Repeat speed", [20, 25, 30, 40, 50, 60], " / s", "", "reload", 40)
+        pick(.Input, "Mouse", "sensitivity", "Mouse speed", ["-0.8", "-0.6", "-0.4", "-0.2", "0", "0.2", "0.4", "0.6", "0.8"], ["-4", "-3", "-2", "-1", "Normal", "+1", "+2", "+3", "+4"], "reload", "0")
+        flip(.Input, "Mouse", "flatMouse", "No mouse acceleration", "reload", true)
+        num_opt(.Input, "Mouse", "cursorSize", "Cursor size", [16, 20, 24, 28, 32, 40, 48], " px", "", "apply-cursor", 24)
+        num_opt(.Power, "When nobody is there", "lockAfter", "Lock after", [0, 1, 2, 5, 10, 15, 30, 60], " min", "never", "apply-idle", 10)
+        num_opt(.Power, "When nobody is there", "screenOffAfter", "Monitors off after", [0, 2, 5, 11, 15, 30, 60], " min", "never", "apply-idle", 11)
+        num_opt(.Power, "When nobody is there", "suspendAfter", "Sleep after", [0, 15, 30, 45, 60, 90, 120], " min", "never", "apply-idle", 0)
+        flip(.Power, "Lock screen", "lockAvatar", "Profile picture", "apply-lock", true)
+        flip(.Power, "Lock screen", "clock24", "24 hour clock", "apply-lock", true)
+        num_opt(.Power, "Night light", "nightTemp", "Warmth", [2500, 3000, 3500, 4000, 4500, 5000], " K", "", "", 4000)
+        flip(.System, "Behaviour", "restoreSession", "Open the last session again", "", true)
+        flip(.System, "Behaviour", "vpnAuto", "Connect Threadgate at login", "", true)
+        flip(.System, "Behaviour", "gameMode", "Game mode", "", true)
+        flip(.System, "Warnings", "warnDisk", "Full disk", "", true)
+        flip(.System, "Warnings", "warnHeat", "Heat", "", true)
+    ]
+}
+
+/// The apps on offer for each job, the ones that are installed.
+const APPS: [(str, str, str); 3] = [
+    ("terminal", "Terminal", "foot kitty ghostty alacritty")
+    ("browser", "Browser", "firefox chromium zen-browser brave google-chrome-stable")
+    ("files", "Files", "artery luciole thunar nautilus dolphin")
+]
+
+fn command_name(command: str) -> str {
+    let parts = command.replace("\"", "").split("/")
+    parts[parts.len() - 1].clone()
+}
+
+/// The choice of one app: what is installed, and what is set now if that is none of them.
+pub fn app_option(key: str, title: str, installed: Vec<str>, now: str) -> Opt {
+    let values: Vec<str> = []
+    let labels: Vec<str> = []
+    let there = false
+    for path in installed {
+        let value = if command_name(now) == command_name(path) { there = true; now.clone() } else { std.json.encode(path.clone()) }
+        values.push(value)
+        labels.push(command_name(path))
+    }
+    if !there && !now.is_empty() { values.push(now.clone()); labels.push(command_name(now)) }
+    pick(.Apps, "Default apps", key, title, values, labels, if key == "terminal" { "reload" } else { "default-apps" }, "")
+}
+
+/// Which of its values an option has, if the file says one of them.
+pub fn chosen_value(o: Opt, now: str) -> Option<u64> {
+    let want = if now.is_empty() { o.fallback.clone() } else { now.clone() }
+    for i in 0..o.values.len() { if o.values[i] == want { return .Some(i) } }
+    .None
+}
+
+/// The value of one key of the settings, as JSON.
+pub fn key_of(json: str, key: str) -> str {
+    let top = std.json.Cursor.new(std.bytes.of_str(json).view_of())
+    let value = top.field(key) catch { std.json.Bad { .. } => return "" }
+    let raw = value.raw() catch { std.json.Bad { .. } => return "" }
+    str_of(raw)
+}
+
+/// Where a number lies that is none of those on offer: at the next one above it.
+pub fn near(o: Opt, now: str) -> u64 {
+    if chosen_value(o, now) is .Some(i) { return i }
+    let have = std.num.parse_f64(now) catch { std.Malformed { .. } => return 0 }
+    for i in 0..o.values.len() {
+        let there = std.num.parse_f64(o.values[i]) catch { std.Malformed { .. } => continue }
+        if there >= have { return i }
+    }
+    if o.values.is_empty() { 0 } else { o.values.len() - 1 }
+}

@@ -1,0 +1,140 @@
+/// The window of the VPN panel. A command goes on when the panel closes.
+namespace bar
+
+pub linear struct VpnRun { open: Option<Sheet<Tunnel, Vpn>>, watch: Option<Worker>, job: Option<Worker>, status: Option<Worker>, asked: u64, metered: u64 }
+
+pub fn VpnRun.new() -> VpnRun { VpnRun { open: .None, watch: .None, job: .None, status: .None, asked: 0, metered: 0 } }
+
+pub fn VpnRun.is_open(r: VpnRun) -> bool { r.open is .Some(_) }
+
+pub fn VpnRun.toggle(mut r: VpnRun, look: Look, at: f32) -> bool needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    if r.is_open() { r.shut(); return true }
+    let app = Tunnel { look: look, busy: r.job is .Some(_), at: at }
+    let .Some(sheet) = open_sheet("rice-vpn", move app) else { return false }
+    r.open = .Some(sheet)
+    r.asked = 0
+    stop_worker(std.mem.replace(mut r.watch, begin_worker([home(".local/bin/threadgate"), "watch"], "")))
+    true
+}
+
+pub fn VpnRun.shut(mut r: VpnRun) needs { ui.WindowHost, std.sys.Process } {
+    stop_worker(std.mem.replace(mut r.watch, .None))
+    stop_worker(std.mem.replace(mut r.status, .None))
+    if std.mem.take(mut r.open) is .Some(s) {
+        let gone = s
+        gone.win.close()
+    }
+}
+
+/// The tunnel's interface, or the one of the default route, and its two byte counters, a line each.
+fn traffic() -> str needs { std.sys.Fs } {
+    let net = "/sys/class/net"
+    let name = ""
+    let names = std.sys.Fs.list(net) catch { std.sys.IoError { .. } => [] }
+    for entry in names {
+        let n = entry.name.clone()
+        // the lowest bit of the flags says that it is up
+        let flags = small("$net/$n/flags")
+        let up = !flags.is_empty() && "13579bdf".contains(flags[flags.len() - 1..flags.len()])
+        if up && small("$net/$n/uevent").contains("DEVTYPE=wireguard") { name = n.clone() }
+    }
+    if name.is_empty() { name = default_route(small("/proc/net/route")) }
+    if name.is_empty() { return "" }
+    "$name\n${small("$net/$name/statistics/rx_bytes").trim()}\n${small("$net/$name/statistics/tx_bytes").trim()}\n"
+}
+
+/// The interface of the default route, from `/proc/net/route`.
+pub fn default_route(table: str) -> str {
+    for line in table.lines() {
+        let f = line.split("\t")
+        if f.len() > 1 && f[1] == "00000000" { return f[0].clone() }
+    }
+    ""
+}
+
+/// Reads on. Once the program is done: all it wrote.
+fn finished(mut slot: Option<Worker>) -> Option<str> needs { std.sys.Process } {
+    let .Some(w) = std.mem.replace(mut slot, .None) else { return .None }
+    let running = move w
+    if read_now(mut running.child, mut running.got) { stop_worker(std.mem.replace(mut slot, .Some(move running))); return .None }
+    let Worker { child, asked: _, since: _, got } = move running
+    child.abort()
+    .Some(got.to_str() catch { Malformed { .. } => "" })
+}
+
+pub fn VpnRun.round(mut r: VpnRun, look: Look) needs { ui.WindowHost, std.sys.Host } {
+    let said = finished(mut r.job)
+    let .Some(open) = std.mem.take(mut r.open) else { return }
+    let s = open
+    if s.app.look != look { s.app.look = look; s.scene.invalidate() }
+    if said is .Some(text) {
+        let lines: Vec<str> = []
+        for line in text.lines() { if !line.trim().is_empty() && lines.len() < 8 { lines.push(line.trim().clone()) } }
+        s.app.log = lines
+        s.app.busy = false
+        s.scene.invalidate()
+        r.asked = 0
+    }
+    if std.mem.replace(mut r.watch, .None) is .Some(w) {
+        let running = move w
+        let more = read_now(mut running.child, mut running.got)
+        let (state, kill) = read_tunnel(running.got.to_str() catch { Malformed { .. } => "" }, s.app.state, s.app.kill)
+        running.got.clear()
+        if state != s.app.state || kill != s.app.kill { s.app.state = state; s.app.kill = kill; s.scene.invalidate(); r.asked = 0 }
+        if more { stop_worker(std.mem.replace(mut r.watch, .Some(move running))) } else {
+            let Worker { child, .. } = move running
+            child.abort()
+        }
+    }
+    let script = home(".local/bin/threadgate")
+    let now = std.sys.Clock.now()
+    // address and answer time are not part of "watch"
+    if s.app.state == "secured" && r.status is .None && now - r.asked >= 5_000_000_000 {
+        r.asked = now
+        stop_worker(std.mem.replace(mut r.status, begin_worker([script.clone(), "status"], "")))
+    }
+    if finished(mut r.status) is .Some(text) {
+        let parts = text.lines()
+        let first = if parts.is_empty() { "" } else { parts[0].clone() }
+        let words = first.split(" · ")
+        let details = if words.len() < 2 { "" } else if words.len() == 2 { words[1].clone() } else { "${words[1]} · ${words[2]}" }
+        if s.app.details != details { s.app.details = details; s.scene.invalidate() }
+    }
+    // the traffic, once a second
+    if now - r.metered >= 1_000_000_000 {
+        r.metered = now
+        s.app.take_traffic(traffic(), now)
+        s.scene.invalidate()
+    }
+    if std.mem.replace(mut s.app.want, .None) is .Some(msg) {
+        if msg == .Profile {
+            let how = profile_choice(s.app.state)
+            if !how.is_empty() {
+                launch([read_terminal(small(home(".config/rice/settings.json"))), "-e", home(".config/hypr/scripts/vpn-profile"), how])
+                s.app.closing = true
+            }
+        } else {
+            let args = tunnel_command(msg, s.app.state, s.app.kill)
+            if !args.is_empty() && r.job is .None {
+                let words: Vec<str> = ["sh", "-c", "exec timeout 90 \"$$0\" \"$$@\" 2>&1", script.clone()]
+                for a in args { words.push(a.clone()) }
+                stop_worker(std.mem.replace(mut r.job, begin_worker(words, "")))
+                s.app.busy = r.job is .Some(_)
+                s.app.log = []
+                s.scene.invalidate()
+            }
+        }
+    }
+    let alive = s.round(10)
+    let closing = !alive || s.app.closing
+    r.open = .Some(s)
+    if closing { r.shut() }
+}
+
+pub fn VpnRun.close(move r: VpnRun) needs { ui.WindowHost, std.sys.Process } {
+    r.shut()
+    let VpnRun { job, watch, status, .. } = move r
+    stop_worker(move job)
+    stop_worker(move watch)
+    stop_worker(move status)
+}

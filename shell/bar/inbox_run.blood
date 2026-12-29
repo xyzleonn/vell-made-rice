@@ -1,0 +1,84 @@
+/// The window of the notifications. It asks for them every second while it is open.
+namespace bar
+
+const INBOX_FADE: u64 = 160_000_000
+
+pub linear struct InboxRun { open: Option<Sheet<Inbox, Press>>, job: Option<Worker>, asked: u64, left: u64 }
+
+pub fn InboxRun.new() -> InboxRun { InboxRun { open: .None, job: .None, asked: 0, left: 0 } }
+
+pub fn InboxRun.is_open(r: InboxRun) -> bool { r.open is .Some(_) }
+
+pub fn InboxRun.toggle(mut r: InboxRun, look: Look, at: f32) -> bool needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    if r.is_open() { r.shut(); return true }
+    let app = Inbox { notes: .None, look: look, at: at }
+    let .Some(sheet) = open_sheet("rice-inbox", move app) else { return false }
+    r.open = .Some(sheet)
+    r.asked = 0
+    r.left = 0
+    true
+}
+
+pub fn InboxRun.shut(mut r: InboxRun) needs { ui.WindowHost, std.sys.Process } {
+    stop_worker(std.mem.replace(mut r.job, .None))
+    if std.mem.take(mut r.open) is .Some(s) {
+        let gone = s
+        gone.win.close()
+    }
+}
+
+pub fn InboxRun.round(mut r: InboxRun, look: Look) needs { ui.WindowHost, std.sys.Host } {
+    let said = finished(mut r.job)
+    let .Some(open) = std.mem.take(mut r.open) else { return }
+    let s = open
+    if s.app.look != look { s.app.look = look; s.scene.invalidate() }
+    // the round after the first picture of the cards
+    if s.app.notes is .Some(_) && !s.app.dealt { s.app.dealt = true; s.scene.invalidate() }
+    if said is .Some(text) {
+        let notes: Option<Vec<Note>> = .Some(notes_of(text))
+        if s.app.notes != notes { s.app.notes = notes.clone(); s.scene.invalidate() }
+    }
+    let now = std.sys.Clock.now()
+    if std.mem.replace(mut s.app.want, .None) is .Some(msg) {
+        let words = inbox_command(msg)
+        if !words.is_empty() {
+            launch(words)
+        }
+        // an answer that is on its way may still hold what was just taken off
+        stop_worker(std.mem.replace(mut r.job, .None))
+        if msg is .Open { .. } { s.app.closing = true }
+        r.asked = now - 800_000_000    // ask again in a moment, once it is gone
+    }
+    if r.job is .None && now - r.asked >= 1_000_000_000 {
+        r.asked = now
+        stop_worker(std.mem.replace(mut r.job, begin_worker(["sh", "-c", ASK_NOTES], "")))
+    }
+    let alive = s.round(10)
+    put_away(std.mem.replace(mut s.app.gone, []))
+    if s.app.closing && r.left == 0 { r.left = now; s.app.leaving = true; s.scene.invalidate() }
+    let closing = !alive || r.left > 0 && now - r.left >= INBOX_FADE
+    r.open = .Some(s)
+    if closing { r.shut() }
+}
+
+/// The list of what was put away, with more on it, one number a line.
+pub fn with_gone(old: str, ids: Vec<u64>) -> str {
+    let all = old.trim().clone()
+    for id in ids { all.push("\n$id") }
+    all
+}
+
+/// Adds to the list of what was put away.
+fn put_away(ids: Vec<u64>) needs { std.sys.Env, std.sys.Fs } {
+    if ids.is_empty() { return }
+    let dir = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let path = "$dir/$NOTES_GONE"
+    let all = with_gone(small(path), ids)
+    std.sys.Fs.write(path, std.bytes.of_str(all)) catch { std.sys.IoError { .. } => () }
+}
+
+pub fn InboxRun.close(move r: InboxRun) needs { ui.WindowHost, std.sys.Process } {
+    r.shut()
+    let InboxRun { job, .. } = move r
+    stop_worker(move job)
+}

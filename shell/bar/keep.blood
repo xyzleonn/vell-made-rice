@@ -1,0 +1,276 @@
+/// What the shell decides on its own while nobody looks: games, warnings, reminders, the last session.
+/// Nothing in here starts a program, see keep_run.blood.
+namespace bar
+
+@derive(std.Json)
+struct Curve { on: bool = false, gains: Vec<f64> = [] }
+
+@derive(std.Json)
+struct KeepSettings {
+    gameMode: bool = true
+    vpnAuto: bool = true
+    restoreSession: bool = true
+    remindBefore: i64 = 10
+    warnDisk: bool = true
+    warnDiskAt: u64 = 90
+    warnHeat: bool = true
+    warnCpuAt: u64 = 90
+    warnGpuAt: u64 = 87
+    warnRain: bool = true
+    placeName: str = ""
+    placeLat: f64 = 0.0
+    placeLon: f64 = 0.0
+    recordAudio: bool = true
+    recordVoice: bool = false
+    replay: str = "games"
+    replaySeconds: u64 = 30
+    terminal: str = "foot"
+    primary: str = ""
+    equalizer: std.Map<str, Curve> = std.Map.new()
+}
+
+/// Steam and Proton games, CS2, osu!, Minecraft, single .exe files and native Unity or Godot games, but no launchers.
+pub fn is_game(class: str) -> bool {
+    let c = std.text.lower(class)
+    for no in ["launcher", "battle.net", "epicgames", "webhelper"] { if c.contains(no) { return false } }
+    for whole in ["gamescope", "cs2", "osu", "osu!"] { if c == whole { return true } }
+    for end in [".exe", ".x86", ".x86_64"] { if c.ends_with(end) { return true } }
+    c.starts_with("steam_app_") || c.starts_with("minecraft")
+}
+
+/// The gains the equalizer needs for this output, as JSON. Empty while it is off or they make no sense.
+pub fn curve_for(all: std.Map<str, Curve>, output: str) -> str {
+    let .Some(c) = all.get_view(output) else { return "" }
+    if !c.on || c.gains.len() != 10 { return "" }
+    let active = false
+    for g in c.gains {
+        if !(g >= -12.0 && g <= 12.0) { return "" }
+        if g <= -0.05 || g >= 0.05 { active = true }
+    }
+    if !active { return "" }
+    std.json.encode(c.gains.clone())
+}
+
+fn digits(text: str, first: u64, end: u64) -> Option<i64> {
+    if text.len() < end { return .None }
+    let n = std.num.parse_u64(text[first..end].clone()) catch {
+        Malformed { .. } => return .None
+        std.Overflow { .. } => return .None
+    }
+    .Some(n.to_i64())
+}
+
+/// The minutes from 1970 to `2026-12-28T18:05`, both on the same clock.
+pub fn minutes_of(text: str) -> Option<i64> {
+    let y = digits(text, 0, 4)?
+    let m = digits(text, 5, 7)?
+    let d = digits(text, 8, 10)?
+    let hour = digits(text, 11, 13)?
+    let minute = digits(text, 14, 16)?
+    if m < 1 || m > 12 || d < 1 || d > 31 || y < 1970 { return .None }
+    // the year begins in March, so that a leap day is its last
+    let from = if m <= 2 { y - 1 } else { y }
+    let days = from * 365 + from / 4 - from / 100 + from / 400 + (153 * ((m + 9) % 12) + 2) / 5 + d - 719469
+    .Some((days * 24 + hour) * 60 + minute)
+}
+
+// the calendar
+
+@derive(std.Json)
+pub struct Coming { uid: str = "", title: str = "", r#where: str = "", link: str = "", start: str = "", allDay: bool = false }
+@derive(std.Json)
+struct EventList { events: Vec<Coming> = [] }
+
+pub fn read_dates(json: str) -> Option<Vec<Coming>> {
+    let all = std.json.decode<EventList>(json) catch { std.json.Bad { .. } => return .None }
+    .Some(all.events)
+}
+
+pub fn date_key(e: Coming) -> str { "${e.uid} ${e.start}" }
+
+/// The events that start within `before` minutes, or did a minute ago, and were not told yet.
+pub fn due(dates: Vec<Coming>, now: str, before: i64, told: Vec<str>) -> Vec<Coming> {
+    let out: Vec<Coming> = []
+    let .Some(at) = minutes_of(now) else { return out }
+    for e in dates {
+        let .Some(start) = minutes_of(e.start) else { continue }
+        if !e.allDay && start >= at - 1 && start - at <= before && !told.contains(date_key(e)) { out.push(e.clone()) }
+    }
+    out
+}
+
+// warnings
+
+pub struct Disk { name: str, used: u64, free: u64, total: u64 }
+
+/// `df -B1 --output=source,used,avail,size,target`: one of each disk, without the boot partition.
+/// Btrfs lists a disk once for each subvolume.
+pub fn read_disks(text: str) -> Vec<Disk> {
+    let seen: Vec<str> = []
+    let out: Vec<Disk> = []
+    for line in text.lines() {
+        let words: Vec<str> = []
+        for w in line.split(" ") { if !w.is_empty() { words.push(w.clone()) } }
+        if words.len() < 5 || !words[0].starts_with("/dev/") || words[0].starts_with("/dev/loop") || seen.contains(words[0]) { continue }
+        if words[4].starts_with("/boot") || words[4].starts_with("/efi") { continue }
+        seen.push(words[0].clone())
+        let place = words[4..words.len()].to_vec()
+        let path = std.text.join(place, " ")
+        let last = path.split("/")
+        out.push(Disk { name: if path == "/" { "System" } else { last[last.len() - 1].clone() }, used: whole_big(words[1].clone()), free: whole_big(words[2].clone()), total: whole_big(words[3].clone()) })
+    }
+    out
+}
+
+const DAY: u64 = 86400
+
+/// The disks to tell about, and which were told when. Told again after a day, or when it was
+/// 2 points below the limit in between.
+pub fn full(disks: Vec<Disk>, told: std.Map<str, u64>, limit: u64, now: u64) -> (Vec<Disk>, std.Map<str, u64>) {
+    let kept: std.Map<str, u64> = std.Map.new()
+    for name in told.keys_view() {
+        let when = told.lookup(name) ?? 0
+        if now < when + DAY { let _ = kept.insert(name.clone(), when) }
+    }
+    let warn: Vec<Disk> = []
+    for d in disks {
+        if d.total == 0 { continue }
+        let percent = percent_full(d)
+        if percent + 2 <= limit { let _ = kept.remove(d.name) }
+        else if percent >= limit && !kept.contains(d.name) {
+            let _ = kept.insert(d.name.clone(), now)
+            warn.push(d.clone())
+        }
+    }
+    (warn, kept)
+}
+
+/// Rounded up, as df does.
+pub fn percent_full(d: Disk) -> u64 { (d.used * 100 + d.total - 1) / d.total }
+
+@derive(Copy, Eq)
+pub struct Heat { count: u64 = 0, told: bool = false }
+
+/// True at the third look in a row at or above the limit, and again only after it was 5 degrees below.
+/// 0 is a temperature nobody knows.
+pub fn Heat.look(mut h: Heat, temp: u64, limit: u64) -> bool {
+    if temp > 0 && temp + 5 <= limit { h.told = false }
+    h.count = if temp >= limit { h.count + 1 } else { 0 }
+    let warn = !h.told && h.count >= 3
+    if warn { h.told = true }
+    warn
+}
+
+@derive(std.Json)
+struct SkyNow { time: str = "", weather_code: f64 = 0.0 }
+@derive(std.Json)
+struct SkyHours { time: Vec<str> = [], weather_code: Vec<f64> = [], precipitation_probability: Vec<f64> = [] }
+@derive(std.Json)
+struct Sky { current: SkyNow, hourly: SkyHours }
+
+/// The rain of the next two hours out of a forecast of open-meteo.com, if it is dry now: what, when and how likely.
+pub fn rain(json: str) -> Option<(str, str, u64)> {
+    let sky = std.json.decode<Sky>(json) catch { std.json.Bad { .. } => return .None }
+    if sky.current.weather_code >= 51.0 { return .None }
+    let now = minutes_of(sky.current.time)?
+    let h = sky.hourly
+    let looked: u64 = 0
+    for i in 0..h.time.len() {
+        if i >= h.weather_code.len() || i >= h.precipitation_probability.len() || looked == 2 { break }
+        if (minutes_of(h.time[i]) ?? 0) <= now { continue }
+        looked += 1
+        let code = h.weather_code[i]
+        let chance = h.precipitation_probability[i]
+        if code < 51.0 || chance < 60.0 { continue }
+        let kind = if code >= 95.0 { "Thunderstorm" } else if (code >= 71.0 && code <= 77.0) || code == 85.0 || code == 86.0 { "Snow" } else { "Rain" }
+        return .Some((kind, h.time[i][11..16].clone(), chance.to_u64()))
+    }
+    .None
+}
+
+// the last session
+
+@derive(std.Json, Eq)
+pub struct Kept { id: str = "", class: str = "", workspace: i64 = 0, hidden: bool = false, place: str = "", dir: str = "", at: u64 = 0 }
+
+/// ~/.local/state/rice/session.json. `trying` stays set if the desktop does not live for a minute with the apps it opened.
+@derive(std.Json, Eq)
+pub struct Session { instance: str = "", trying: bool = false, apps: Vec<Kept> = [], last: Vec<Kept> = [] }
+
+@derive(std.Json)
+struct RawHome { id: i64 = 0, name: str = "" }
+@derive(std.Json)
+struct RawOpen { class: str = "", pid: i64 = 0, mapped: bool = true, floating: bool = false, focusHistoryID: i64 = 0, monitor: i64 = 0, at: Vec<i64> = [0, 0], workspace: RawHome }
+@derive(std.Json)
+struct RawSide { id: i64 = 0, width: i64 = 0, height: i64 = 0, transform: u64 = 0 }
+
+/// An open window, in the order they stand on their workspaces.
+pub struct Standing { class: str, pid: i64, used: i64, workspace: i64, hidden: bool, floating: bool }
+
+/// From `j/clients` and `j/monitors`: from the left, on an upright monitor from the top.
+pub fn standing(clients: str, monitors: str) -> Vec<Standing> {
+    let all = std.json.decode<Vec<RawOpen>>(clients) catch { std.json.Bad { .. } => return [] }
+    let screens = std.json.decode<Vec<RawSide>>(monitors) catch { std.json.Bad { .. } => [] }
+    let rows: Vec<((i64, i64, i64), Standing)> = []
+    for i in 0..all.len() {
+        let hidden = all[i].workspace.name == "special:hidden"
+        if all[i].class.is_empty() || !all[i].mapped || all[i].at.len() < 2 || (all[i].workspace.id <= 0 && !hidden) { continue }
+        let upright = false
+        for s in screens { if s.id == all[i].monitor { upright = (s.height > s.width) != (s.transform % 2 == 1) } }
+        let (x, y) = (all[i].at[0], all[i].at[1])
+        rows.push(((all[i].workspace.id, if upright { y } else { x }, if upright { x } else { y }), Standing { class: all[i].class.clone(), pid: all[i].pid, used: all[i].focusHistoryID, workspace: std.num.max(all[i].workspace.id, 0), hidden: hidden, floating: all[i].floating }))
+    }
+    std.sort.sort_by_key(mut rows) { r => r.0 }
+    let out: Vec<Standing> = []
+    for r in rows { out.push(r.1.clone()) }
+    out
+}
+
+/// The app of a window class.
+pub fn app_of(apps: Vec<App>, class: str) -> Option<App> {
+    let low = std.text.lower(class)
+    for a in apps { if std.text.lower(a.class) == low { return .Some(a.clone()) } }
+    for a in apps { if std.text.lower(a.id) == low { return .Some(a.clone()) } }
+    .None
+}
+
+const KEPT_MOST: u64 = 30
+
+/// What to open again after the next login: one entry for each app, the window used last stands for it.
+/// Only terminals come back one by one, `dirs` says where each window's shell is. No games.
+pub fn worth_keeping(windows: Vec<Standing>, dirs: Vec<str>, apps: Vec<App>, terminal: str) -> Vec<Kept> {
+    let order: Vec<u64> = []
+    for i in 0..windows.len() { order.push(i) }
+    std.sort.sort_by_key(mut order) { i => windows[i].used }
+    let seen: Vec<str> = []
+    let out: Vec<Kept> = []
+    for i in order {
+        let w = windows[i]
+        if w.class == "rice-shell" || is_game(w.class) { continue }
+        let .Some(app) = app_of(apps, w.class) else { continue }
+        let shell = !app.exec.is_empty() && (app.exec[0] == terminal || app.exec[0].ends_with("/$terminal"))
+        if !shell && seen.contains(app.id) { continue }
+        seen.push(app.id.clone())
+        out.push(Kept { id: app.id.clone(), class: w.class.clone(), workspace: w.workspace, hidden: w.hidden, place: if w.floating { "float" } else { "" }, dir: if shell && i < dirs.len() { dirs[i].clone() } else { "" }, at: i })
+    }
+    std.sort.sort_by_key(mut out) { k => k.at }
+    if out.len() > KEPT_MOST { out[0..KEPT_MOST].to_vec() } else { out }
+}
+
+@derive(std.Json)
+struct Wanted { command: Vec<str>, class: str, name: str, dir: str, workspace: i64, hidden: bool, place: str }
+
+/// What `scripts/modes restore` reads. Apps that are gone are left out; empty if none is left.
+pub fn reopen_json(last: Vec<Kept>, apps: Vec<App>, terminal: str) -> str {
+    let out: Vec<Wanted> = []
+    for k in last {
+        for a in apps {
+            if a.id != k.id { continue }
+            let command: Vec<str> = if a.terminal { [terminal.clone(), "-e"] } else { [] }
+            for w in a.exec { command.push(w.clone()) }
+            out.push(Wanted { command: command, class: k.class.clone(), name: a.name.clone(), dir: k.dir.clone(), workspace: k.workspace, hidden: k.hidden, place: k.place.clone() })
+            break
+        }
+    }
+    if out.is_empty() { "" } else { std.json.encode(out) }
+}

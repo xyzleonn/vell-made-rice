@@ -1,0 +1,395 @@
+/// The settings window at work: what it reads, what it changes, and the way back for monitors.
+namespace bar
+
+/// Own wallpapers first, then those of the system.
+const FIND_WALLS: str = "find -L \"$$HOME/Pictures/Wallpapers\" -type f 2>/dev/null | sort; find -L /usr/share/wallpapers -type f 2>/dev/null | sort"
+const SOUND_DEVICES: str = "pactl get-default-sink; pactl get-default-source; pactl -f json list sinks; echo; pactl -f json list sources"
+const PREVIEW_STEP_NS: u64 = 90_000_000
+const WALL_W: u64 = 320
+const WALL_H: u64 = 180
+const WALL_MOST: u64 = 90
+const WALL_PIXELS: u64 = 80_000_000
+const WALL_BYTES: u64 = 40_000_000
+/// How long a monitor change waits for "Keep" before it is taken back.
+const KEEP_WITHIN: u64 = 15
+const CARD_EVERY: u64 = 2_000_000_000
+
+/// The monitor settings as they were, and when they come back.
+struct Back { monitors: str, primary: str, at: u64 }
+
+pub linear struct SettingsRun {
+    open: Option<Sheet<Setup, Do>>
+    walls: Option<Worker>
+    sound: Option<Worker>
+    thumbs: Icons
+    back: Option<Back>
+    card: Option<Worker>            // reads the graphics card
+    card_job: Option<Worker>        // changes it; goes on with the window gone
+    card_todo: Vec<(str, str)>      // what to change next, each thing once
+    card_due: u64
+}
+
+/// `pictures` is this program's own command that prints a wallpaper's pixels.
+pub fn SettingsRun.new(move pictures: Vec<str>) -> SettingsRun {
+    let thumbs = Icons.of_clips(pictures)
+    thumbs.wide = WALL_W
+    thumbs.high = WALL_H
+    SettingsRun { open: .None, walls: .None, sound: .None, thumbs: thumbs, back: .None, card: .None, card_job: .None, card_todo: [], card_due: 0 }
+}
+
+pub fn SettingsRun.is_open(r: SettingsRun) -> bool { r.open is .Some(_) }
+
+fn settings_path() -> str needs { std.sys.Env } { home(".config/rice/settings.json") }
+
+/// Puts monitors and main monitor into settings.json and lets Hyprland read it again.
+fn put_screens(monitors: str, primary: str) -> bool needs { std.sys.Env, std.sys.Fs, std.sys.Process } {
+    let old = small(settings_path())
+    let .Some(one) = with_key(old, "monitors", monitors) else { return false }
+    let .Some(two) = with_key(one, "primary", std.json.encode(primary.clone())) else { return false }
+    std.sys.Fs.write(settings_path(), std.bytes.of_str(two)) catch { std.sys.IoError { .. } => return false }
+    launch(["hyprctl", "reload"])
+    true
+}
+
+fn read_saved() -> RiceSettings needs { std.sys.Env, std.sys.Fs } {
+    std.json.decode<RiceSettings>(small(settings_path())) catch { std.json.Bad { .. } => RiceSettings {} }
+}
+
+/// The wallpaper of each monitor, in their order.
+fn used_of(screens: Vec<Display>, saved: RiceSettings) -> Vec<str> {
+    let out: Vec<str> = []
+    for d in screens { out.push(saved.wallpapers.lookup(d.name) ?? "") }
+    out
+}
+
+fn SettingsRun.reread(mut r: SettingsRun, mut s: Sheet<Setup, Do>) needs { std.sys.Env, std.sys.Fs, std.sys.Unix, std.sys.Net, std.sys.Clock, std.sys.Process } {
+    let saved = read_saved()
+    if ask("j/monitors all") is .Some(text) { s.app.screens = read_screens_setup(text, small(settings_path())) }
+    s.app.primary = saved.primary.clone()
+    s.app.vrr = saved.vrr
+    s.app.used = used_of(s.app.screens, saved)
+    let text = small(settings_path())
+    let all = options()
+    for (key, title, names) in APPS {
+        let installed: Vec<str> = []
+        for name in names.split(" ") {
+            for path in [home(".local/bin/$name"), "/usr/bin/$name"] {
+                if std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } { installed.push(path.clone()); break }
+            }
+        }
+        all.push(app_option(key, title, installed, key_of(text, key)))
+    }
+    let now: Vec<str> = []
+    for o in all { now.push(key_of(text, o.key)) }
+    s.app.opts = all
+    s.app.now = now
+    let wmodes: Vec<WidgetLayout> = []
+    for d in s.app.screens { wmodes.push(widget_layout_of(text, d.name)) }
+    s.app.widgets = wmodes
+    if s.app.page == .Shortcuts { if ask("j/binds") is .Some(text) { s.app.binds = read_binds(text) } }
+    if s.app.page == .Sound { stop_worker(std.mem.replace(mut r.sound, begin_worker(["sh", "-c", SOUND_DEVICES], ""))) }
+    if s.app.page == .System { s.app.facts = facts() }
+    if s.app.page == .Graphics { r.card_due = 0 }
+    s.scene.invalidate()
+}
+
+fn facts() -> Vec<Fact> needs { std.sys.Fs } {
+    let cpu = ""
+    for line in small("/proc/cpuinfo").lines() {
+        if line.starts_with("model name") { let p = line.split(": "); if p.len() > 1 { cpu = p[1].clone() }; break }
+    }
+    let memory: u64 = 0
+    for line in small("/proc/meminfo").lines() {
+        if line.starts_with("MemTotal:") { memory = whole_big(line.replace("MemTotal:", "").replace("kB", "").trim().clone()) }
+    }
+    let up = whole_big(small("/proc/uptime").split(".")[0].clone())
+    [
+        Fact { name: "Computer", value: small("/etc/hostname").trim().clone() }
+        Fact { name: "Kernel", value: small("/proc/sys/kernel/osrelease").trim().clone() }
+        Fact { name: "Processor", value: cpu }
+        Fact { name: "Memory", value: "${(memory + 500000) / 1000000} GB" }
+        Fact { name: "Running for", value: "${up / 3600} h ${up / 60 % 60} min" }
+    ]
+}
+
+/// Opens the window, or closes it. False if the window cannot open.
+pub fn SettingsRun.toggle(mut r: SettingsRun, look: Look, page: Page) -> bool needs { ui.WindowHost, ui.WaylandHost, std.sys.Host } {
+    if r.is_open() { r.shut(); return true }
+    let app = Setup.new(look)
+    app.page = page
+    let .Some(sheet) = open_sheet("rice-settings", move app) else { return false }
+    let s = sheet
+    r.reread(mut s)
+    r.open = .Some(s)
+    stop_worker(std.mem.replace(mut r.walls, begin_worker(["sh", "-c", FIND_WALLS], "")))
+    true
+}
+
+pub fn SettingsRun.shut(mut r: SettingsRun) needs { ui.WindowHost, std.sys.Process } {
+    stop_worker(std.mem.replace(mut r.walls, .None))
+    stop_worker(std.mem.replace(mut r.sound, .None))
+    stop_worker(std.mem.replace(mut r.card, .None))
+    r.thumbs.forget_window()
+    if std.mem.take(mut r.open) is .Some(s) { let gone = s; gone.win.close() }
+}
+
+/// Changes one monitor, or their order, and remembers the way back.
+fn SettingsRun.change(mut r: SettingsRun, screens: Vec<Display>, primary: str, mut s: Sheet<Setup, Do>) needs { std.sys.Host } {
+    let saved = read_saved()
+    let before = if std.mem.take(mut r.back) is .Some(b) { b } else {
+        // what runs now: saved or not, it is what has to come back
+        let now = if ask("j/monitors all") is .Some(text) { read_screens_setup(text, small(settings_path())) } else { [] }
+        Back { monitors: screens_json(now), primary: saved.primary.clone(), at: 0 }
+    }
+    if !put_screens(screens_json(screens), primary) { return }
+    before.at = std.sys.Clock.now() + KEEP_WITHIN * 1_000_000_000
+    r.back = .Some(before)
+    s.app.screens = screens.clone()
+    s.app.primary = primary.clone()
+    s.app.left = KEEP_WITHIN
+    s.scene.invalidate()
+}
+
+fn SettingsRun.revert(mut r: SettingsRun) needs { std.sys.Host } {
+    if std.mem.take(mut r.back) is .Some(b) { let _ = put_screens(b.monitors, b.primary) }
+}
+
+fn SettingsRun.obey(mut r: SettingsRun, mut s: Sheet<Setup, Do>) needs { std.sys.Host } {
+    let todo = std.mem.take(mut s.app.todo)
+    while !todo.is_empty() {
+        let .Some(deed) = todo.try_remove(0) else { break }
+        let screens = s.app.screens.clone()
+        let primary = s.app.primary.clone()
+        match deed {
+            .Show { .. } => r.reread(mut s)
+            .Wall { at } => {
+                if at >= s.app.walls.len() { continue }
+                let path = s.app.walls[at].clone()
+                let screen = if s.app.target > 0 && s.app.target - 1 < screens.len() { screens[s.app.target - 1].name.clone() } else { "" }
+                let on: Vec<str> = []
+                for d in screens { on.push(d.name.clone()) }
+                choose_wall(on, path, screen)
+                for i in 0..s.app.used.len() { if s.app.target == 0 || s.app.target == i + 1 { s.app.used[i] = path.clone() } }
+                s.scene.invalidate()
+            }
+            .Random => {
+                let others: Vec<u64> = []
+                for i in 0..s.app.walls.len() { if !s.app.used.contains(s.app.walls[i]) { others.push(i) } }
+                if !others.is_empty() { todo.push(Do.Wall { at: others[std.sys.Clock.now() / 1000 % others.len()] }) }
+            }
+            .Scale { mon, to } => { if mon < screens.len() && screens[mon].scale != to { screens[mon].scale = to; r.change(screens, primary, mut s) } }
+            .Turn { mon, to } => { if mon < screens.len() && screens[mon].turn != to { screens[mon].turn = to; r.change(screens, primary, mut s) } }
+            .Size { mon, at } => {
+                if mon >= screens.len() { continue }
+                let sizes = sizes_of(screens[mon].modes)
+                if at >= sizes.len() { continue }
+                let size = sizes[at].clone()
+                if screens[mon].mode.split("@")[0] == size { continue }
+                for m in screens[mon].modes.clone() {
+                    if m.split("@")[0] == size { screens[mon].mode = m.clone(); break }
+                }
+                if !scales_of(screens[mon].mode).contains(screens[mon].scale) { screens[mon].scale = 120 }
+                r.change(screens, primary, mut s)
+            }
+            .Rate { mon, at } => {
+                if mon >= screens.len() { continue }
+                let rates = rates_of(screens[mon].modes, screens[mon].mode)
+                if at >= rates.len() || rates[at] == screens[mon].mode { continue }
+                screens[mon].mode = rates[at].clone()
+                r.change(screens, primary, mut s)
+            }
+            .Primary { mon } => { if mon < screens.len() && screens[mon].name != primary { let name = screens[mon].name.clone(); r.change(screens, name, mut s) } }
+            .Earlier { mon } => {
+                if mon == 0 || mon >= screens.len() { continue }
+                let moved = screens[mon].clone()
+                let _ = try screens.remove(mon)
+                screens.insert(mon - 1, moved) catch { std.NotFound { .. } => () }
+                r.change(screens, primary, mut s)
+                s.app.used = used_of(s.app.screens, read_saved())
+            }
+            .Keep => { r.back = .None; s.app.left = 0; s.scene.invalidate() }
+            .Revert => { r.revert(); s.app.left = 0; r.reread(mut s) }
+            .Output { at } => {
+                if at >= s.app.outputs.len() { continue }
+                launch(["pactl", "set-default-sink", s.app.outputs[at].name.clone()])
+                for i in 0..s.app.outputs.len() { s.app.outputs[i].on = i == at }
+                s.scene.invalidate()
+            }
+            .Input { at } => {
+                if at >= s.app.inputs.len() { continue }
+                launch(["pactl", "set-default-source", s.app.inputs[at].name.clone()])
+                for i in 0..s.app.inputs.len() { s.app.inputs[i].on = i == at }
+                s.scene.invalidate()
+            }
+            .Vrr => {
+                let on = !s.app.vrr
+                if with_key(small(settings_path()), "vrr", if on { "true" } else { "false" }) is .Some(text) {
+                    std.sys.Fs.write(settings_path(), std.bytes.of_str(text)) catch { std.sys.IoError { .. } => continue }
+                    launch(["hyprctl", "reload"])
+                    s.app.vrr = on
+                    s.scene.invalidate()
+                }
+            }
+            .Set { at, to } => {
+                if at >= s.app.opts.len() || to >= s.app.opts[at].values.len() { continue }
+                let o = s.app.opts[at].clone()
+                let value = o.values[to].clone()
+                let .Some(text) = with_key(small(settings_path()), o.key, value) else { continue }
+                std.sys.Fs.write(settings_path(), std.bytes.of_str(text)) catch { std.sys.IoError { .. } => continue }
+                if o.then == "reload" { launch(["hyprctl", "reload"]) }
+                else if !o.then.is_empty() { launch([home(".config/hypr/scripts/${o.then}")]) }
+                s.app.now[at] = value
+                s.scene.invalidate()
+            }
+            .Widget { mon, to } => {
+                if mon >= s.app.screens.len() { continue }
+                let mons: Vec<str> = []
+                for d in s.app.screens { mons.push(d.name.clone()) }
+                let .Some(text) = with_widget_layout(small(settings_path()), mons, s.app.screens[mon].name, to) else { continue }
+                std.sys.Fs.write(settings_path(), std.bytes.of_str(text)) catch { std.sys.IoError { .. } => continue }
+                while s.app.widgets.len() < s.app.screens.len() { s.app.widgets.push(.Auto) }
+                s.app.widgets[mon] = to
+                s.scene.invalidate()
+            }
+            .CardPower { to } => {
+                let .Some(now) = s.app.card.clone() else { continue }
+                now.cap = to
+                let word = if to == now.cap_default { "default" } else { "$to" }
+                s.app.card = .Some(now)
+                r.want_card("power", word, mut s)
+            }
+            .CardFan { to } => {
+                let .Some(now) = s.app.card.clone() else { continue }
+                now.way = .Some(to)
+                s.app.card = .Some(now)
+                r.want_card("fan", fan_word(to), mut s)
+            }
+            .Restart => { launch([home(".config/hypr/scripts/restart-shell")]) }
+            _ => ()
+        }
+    }
+}
+
+/// Notes a change for the card. What was read before it no longer counts.
+fn SettingsRun.want_card(mut r: SettingsRun, what: str, to: str, mut s: Sheet<Setup, Do>) needs { std.sys.Process } {
+    let next: Vec<(str, str)> = []
+    for (w, t) in r.card_todo { if w != what { next.push((w.clone(), t.clone())) } }
+    next.push((what.clone(), to.clone()))
+    r.card_todo = next
+    stop_worker(std.mem.replace(mut r.card, .None))
+    s.app.card_failed = false
+    s.scene.invalidate()
+}
+
+/// One change after the other, also once the window is closed. True if one has failed.
+fn SettingsRun.work_card(mut r: SettingsRun) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let failed = false
+    if wall_done(mut r.card_job) is .Some(text) { failed = text.trim() != "ok"; r.card_due = 0 }
+    if r.card_job is .None && !r.card_todo.is_empty() {
+        let .Some((what, to)) = r.card_todo.try_remove(0) else { return failed }
+        stop_worker(std.mem.replace(mut r.card_job, begin_worker(["/proc/self/exe", "card", what, to], "")))
+    }
+    failed
+}
+
+/// Picture files only, at most `WALL_MOST`.
+pub fn read_walls(text: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for line in text.lines() {
+        if out.len() >= WALL_MOST { break }
+        let low = line.lower()
+        if low.ends_with(".jpg") || low.ends_with(".jpeg") || low.ends_with(".png") || low.ends_with(".webp") { out.push(line.clone()) }
+    }
+    out
+}
+
+/// Reads on. What the program wrote, once it is done.
+fn wall_done(mut job: Option<Worker>) -> Option<str> needs { std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    let .Some(w) = std.mem.replace(mut job, .None) else { return .None }
+    let one = w
+    let more = read_now(mut one.child, mut one.got)
+    if more && now - one.since < 5_000_000_000 { stop_worker(std.mem.replace(mut job, .Some(move one))); return .None }
+    let Worker { child, asked: _, since: _, got } = move one
+    child.abort()
+    .Some(got.to_str() catch { Malformed { .. } => "" })
+}
+
+/// One turn of the loop.
+pub fn SettingsRun.round(mut r: SettingsRun, look: Look) needs { ui.WindowHost, std.sys.Host } {
+    // the way back counts down even with the window gone, as it may be when a monitor changes
+    let left: u64 = 0
+    if r.back is .Some(b) {
+        let now = std.sys.Clock.now()
+        if now >= b.at { r.revert() } else { left = (b.at - now) / 1_000_000_000 + 1 }
+    }
+    let card_failed = r.work_card()
+    let .Some(open) = std.mem.take(mut r.open) else { return }
+    let s = open
+    if card_failed { s.app.card_failed = true; s.scene.invalidate() }
+    if s.app.look != look { s.app.look = look; s.scene.invalidate() }
+    if s.app.left != left { s.app.left = left; if left == 0 { r.reread(mut s) }; s.scene.invalidate() }
+    if wall_done(mut r.walls) is .Some(text) { s.app.walls = read_walls(text); s.scene.invalidate() }
+    if wall_done(mut r.sound) is .Some(text) {
+        let lines: Vec<str> = []
+        for line in text.lines() { lines.push(line.clone()) }
+        if lines.len() >= 4 {
+            s.app.outputs = read_devs(lines[2], lines[0])
+            s.app.inputs = read_devs(lines[3], lines[1])
+            s.scene.invalidate()
+        }
+    }
+    if s.app.page == .Wallpaper || s.app.page == .Look {
+        if s.app.page == .Wallpaper {
+            for path in s.app.walls { r.thumbs.want(path) }
+        } else if !s.app.used.is_empty() && !s.app.used[0].is_empty() {
+            r.thumbs.want(s.app.used[0])
+        }
+        if r.thumbs.collect(mut s.win) { s.app.pictures = r.thumbs.ids.clone(); s.scene.invalidate() }
+    }
+    if s.app.page == .Graphics {
+        if wall_done(mut r.card) is .Some(text) {
+            s.app.card = read_card(text)
+            s.app.card_read = true
+            s.scene.invalidate()
+        }
+        let now = std.sys.Clock.now()
+        if r.card is .None && r.card_job is .None && r.card_todo.is_empty() && now >= r.card_due {
+            stop_worker(std.mem.replace(mut r.card, begin_worker(["/proc/self/exe", "card"], "")))
+            r.card_due = now + CARD_EVERY
+        }
+    }
+    if s.app.page == .Look {
+        let tick = std.sys.Clock.now() / PREVIEW_STEP_NS
+        if s.app.tick != tick { s.app.tick = tick; s.scene.invalidate() }
+    }
+    let alive = s.round(10)
+    r.obey(mut s)
+    let closing = !alive || s.app.closing
+    r.open = .Some(s)
+    if closing { r.shut() }
+}
+
+pub fn SettingsRun.close(move r: SettingsRun) needs { ui.WindowHost, std.sys.Process } {
+    r.shut()
+    let SettingsRun { walls, sound, thumbs, card, card_job, .. } = move r
+    stop_worker(move card)
+    stop_worker(move card_job)
+    stop_worker(move walls)
+    stop_worker(move sound)
+    thumbs.close()
+}
+
+/// The middle of a picture in the size of the previews. RGBA.
+pub fn wall_cut(pixels: [u8], w: u64, h: u64) -> Vec<u8> { cut_to(pixels, w, h, WALL_W, WALL_H) }
+
+/// `rice-shell wall PATH`: a wallpaper's preview as pixels on standard output.
+fn print_wall(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return 1 }
+    if !(s.kind is .File) || s.len > WALL_BYTES { return 1 }
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 1 }
+    let p = image.decode(raw, image.Caps { max_pixels: WALL_PIXELS }) catch { _ => return 1 }
+    let out = wall_cut(p.pixels, p.w.to_u64(), p.h.to_u64())
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+    0
+}

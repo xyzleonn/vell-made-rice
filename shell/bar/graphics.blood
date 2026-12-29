@@ -1,0 +1,159 @@
+/// The graphics card as the LACT service knows it: its state, its power limit and its fan.
+/// No sockets and no windows in here.
+namespace bar
+
+/// `Auto` leaves the fan to the card, `Cool` starts it earlier, `Full` is all it can do.
+@derive(Copy, Eq, Show)
+pub enum FanWay { Auto, Cool, Full }
+
+@derive(Eq, Show)
+pub struct Card {
+    name: str
+    driver: str
+    heat: u64               // degrees
+    busy: u64               // percent
+    used: u64               // MB of its memory
+    total: u64
+    clock: u64              // MHz
+    watts: u64
+    cap: u64                // the power limit in watts; 0 if it cannot be set
+    cap_min: u64
+    cap_max: u64
+    cap_default: u64
+    fan: u64                // percent
+    rpm: u64
+    has_fan: bool
+    way: Option<FanWay>     // nothing for a curve of somebody else
+}
+
+@derive(std.Json)
+struct RawCard { id: str = "", name: str = "", device_type: str = "" }
+@derive(std.Json)
+struct RawCards { status: str = "", data: Vec<RawCard> = [] }
+@derive(std.Json)
+struct RawFan { control_enabled: bool = false, control_mode: str = "", static_speed: f64 = 0.0, curve: std.Map<str, f64> = std.Map.new(), pwm_current: f64 = -1.0, speed_current: f64 = 0.0 }
+@derive(std.Json)
+struct RawClock { gpu_clockspeed: f64 = 0.0 }
+@derive(std.Json)
+struct RawVram { total: f64 = 0.0, used: f64 = 0.0 }
+@derive(std.Json)
+struct RawPower { average: f64 = 0.0, current: f64 = 0.0, cap_current: f64 = 0.0, cap_max: f64 = 0.0, cap_min: f64 = 0.0, cap_default: f64 = 0.0 }
+@derive(std.Json)
+struct RawHeat { current: f64 = 0.0 }
+@derive(std.Json)
+struct RawStats {
+    fan: RawFan = RawFan {}
+    clockspeed: RawClock = RawClock {}
+    vram: RawVram = RawVram {}
+    power: RawPower = RawPower {}
+    temps: std.Map<str, RawHeat> = std.Map.new()
+    busy_percent: f64 = 0.0
+}
+@derive(std.Json)
+struct RawAnswer { status: str = "", data: RawStats = RawStats {} }
+
+fn rounded(n: f64) -> u64 { if n > 0.0 && n < 1.0e15 { (n + 0.5).to_u64() } else { 0 } }
+
+/// The card to show, id and name: the one with its own memory before the one in the processor.
+pub fn pick_card(answer: str) -> Option<(str, str)> {
+    let all = std.json.decode<RawCards>(answer) catch { std.json.Bad { .. } => return .None }
+    if all.status != "ok" || all.data.is_empty() { return .None }
+    for c in all.data { if c.device_type == "Dedicated" { return .Some((c.id.clone(), c.name.clone())) } }
+    .Some((all.data[0].id.clone(), all.data[0].name.clone()))
+}
+
+/// Temperature to speed of `Cool`. A card refuses speeds below its smallest, which is 30 % here.
+const COOL: [(str, f64); 5] = [("40", 0.4), ("50", 0.55), ("60", 0.7), ("70", 0.85), ("80", 1.0)]
+
+pub fn fan_word(w: FanWay) -> str {
+    match w {
+        .Auto => "auto"
+        .Cool => "cool"
+        .Full => "full"
+    }
+}
+
+fn way_of(f: RawFan) -> Option<FanWay> {
+    if !f.control_enabled { return .Some(.Auto) }
+    if f.control_mode == "static" { return if f.static_speed > 0.99 { .Some(.Full) } else { .None } }
+    if f.curve.len() != 5 { return .None }
+    for (heat, speed) in COOL {
+        let there = f.curve.lookup(heat) ?? 0.0
+        if there < speed - 0.01 || there > speed + 0.01 { return .None }
+    }
+    .Some(.Cool)
+}
+
+/// What `rice-shell card` prints: name, driver and LACT's own answer, a line each.
+pub fn read_card(text: str) -> Option<Card> {
+    let lines = text.lines()
+    if lines.len() < 3 { return .None }
+    let got = std.json.decode<RawAnswer>(lines[2]) catch { std.json.Bad { .. } => return .None }
+    if got.status != "ok" { return .None }
+    let d = got.data
+    let heat = 0.0
+    if d.temps.get_view("GPU") is .Some(t) { heat = t.current } else if d.temps.get_view("edge") is .Some(t) { heat = t.current }
+    .Some(Card {
+        name: lines[0].clone()
+        driver: lines[1].clone()
+        heat: rounded(heat)
+        busy: rounded(d.busy_percent)
+        used: rounded(d.vram.used / 1048576.0)
+        total: rounded(d.vram.total / 1048576.0)
+        clock: rounded(d.clockspeed.gpu_clockspeed)
+        watts: rounded(if d.power.current > 0.0 { d.power.current } else { d.power.average })
+        cap: rounded(d.power.cap_current)
+        cap_min: rounded(d.power.cap_min)
+        cap_max: rounded(d.power.cap_max)
+        cap_default: rounded(d.power.cap_default)
+        fan: rounded(d.fan.pwm_current / 2.55)
+        rpm: rounded(d.fan.speed_current)
+        has_fan: d.fan.pwm_current >= 0.0
+        way: way_of(d.fan)
+    })
+}
+
+/// The limits on offer: every ten watts, the ends and the card's own.
+pub fn cap_steps(c: Card) -> Vec<u64> {
+    let out: Vec<u64> = []
+    if c.cap_max == 0 || c.cap_min > c.cap_max { return out }
+    for n in c.cap_min..=c.cap_max { if n % 10 == 0 || n == c.cap_min || n == c.cap_max || n == c.cap_default { out.push(n) } }
+    out
+}
+
+/// The next step below or above the limit; itself where there is none.
+pub fn next_cap(c: Card, up: bool) -> u64 {
+    let best = c.cap
+    for n in cap_steps(c) {
+        if up && n > c.cap { return n }
+        if !up && n < c.cap { best = n }
+    }
+    best
+}
+
+/// LACT's settings for the card with one thing changed. `had` is its answer to `get_gpu_config`,
+/// everything else in there stays. Nothing if the change is none we know.
+pub fn changed_config(had: str, what: str, to: str) -> Option<str> {
+    let data = key_of(had, "data")
+    let old = if data.is_empty() || data == "null" { "{\"fan_control_enabled\":false}" } else { data }
+    let out = match what {
+        "power" => with_key(old, "power_cap", if to == "default" { "null" } else { "${whole_big(to)}.0" })?
+        "fan" => {
+            if to == "auto" { with_key(old, "fan_control_enabled", "false")? } else {
+                let curve: Vec<str> = []
+                for (heat, speed) in COOL { curve.push("\"$heat\":$speed") }
+                let mode = match to {
+                    "cool" => "curve"
+                    "full" => "static"
+                    _ => return .None
+                }
+                let set = "{\"mode\":\"$mode\",\"static_speed\":1.0,\"temperature_key\":\"edge\",\"interval_ms\":500,\"curve\":{${std.text.join(curve, ",")}},\"spindown_delay_ms\":5000,\"change_threshold\":2}"
+                let on = with_key(old, "fan_control_enabled", "true")?
+                with_key(on, "fan_control_settings", set)?
+            }
+        }
+        _ => return .None
+    }
+    // LACT reads one line per order
+    .Some(out.replace("\n", " "))
+}

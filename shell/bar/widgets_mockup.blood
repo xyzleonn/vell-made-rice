@@ -1,0 +1,60 @@
+/// Interactive/headless preview of the desktop widget layouts using the real `widgets_view.blood`.
+/// Run `rice-shell mockup [1|2|3]` (Esc closes) or `--headless-render OUT.png`.
+namespace bar
+
+struct Mockup {
+    look: Look
+    layout: WidgetLayout
+    bg: ui.ImageId
+    data: WidgetData
+    closed: bool = false
+}
+
+impl ui.App<WallMsg> for Mockup {
+    fn draw(s: Mockup, mut v: ui.View<WallMsg>) {
+        let size = ui.Size { w: v.width(), h: v.height() }
+        let base = v.style(ui.Style { bg: .Some(s.look.surface) })
+        v.stack("root", ui.Box { w: .Fill, h: .Fill, style: base }) { mut v =>
+            if !s.bg.is_none() { v.image("bg", size, s.bg) }
+            draw_desktop_widgets(s.layout, s.look, s.data, 48.0, mut v)
+        }
+    }
+    fn on(mut s: Mockup, msg: WallMsg, mut _cmds: ui.Cmds<WallMsg>) {
+        if msg != .Nothing { s.closed = true }
+    }
+}
+
+fn load_mockup_wall(mut win: ui.Window, wide: u64, high: u64) -> ui.ImageId needs { ui.WindowHost, std.sys.Env, std.sys.Fs } {
+    let path = wall_of(small(settings_path()), "DP-1")
+    if path.is_empty() { return ui.ImageId.none() }
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return ui.ImageId.none() }
+    let p = image.decode(raw, image.Caps { max_pixels: WALL_PIXELS }) catch { _ => return ui.ImageId.none() }
+    let pixels = cut_to(p.pixels, p.w.to_u64(), p.h.to_u64(), wide, high)
+    win.upload_image(pixels.view_of(), wide, high)
+}
+
+fn run_mockup(concept: u64, headless_png: str) -> u8 needs { ui.WindowHost, std.sys.Host } {
+    let layout: WidgetLayout = if concept == 2 { .Editorial } else if concept == 3 { .Portrait } else { .Bento }
+    let w: f32 = if concept == 3 { 640.0 } else { 1280.0 }
+    let h: f32 = if concept == 3 { 1040.0 } else { 760.0 }
+    let win = ui.Window.open(w, h, "rice-widgets-mockup", .Dark, .FloatingPanel {})
+    if !win.is_open() { return 1 }
+    defer { win.close() }
+    let _ = win.font(TEXT_FACE, "Inter", 2)
+    let bg = load_mockup_wall(mut win, w.to_u64(), h.to_u64())
+    let app = Mockup { look: Look.night(), layout: layout, bg: bg, data: sample_widget_data() }
+    let scene = ui.Scene.new<WallMsg>(w, h)
+    if !headless_png.is_empty() {
+        let kind = scene.step_host(app, mut win)
+        let _ = win.present(mut scene, kind, false)
+        if !win.screenshot(headless_png) { return 1 }
+        return 0
+    }
+    loop {
+        let kind = scene.step_host(app, mut win)
+        if !(kind is .Idle) || win.has_pending_submit() { let _ = win.present(mut scene, kind, scene.wants_frame()) }
+        let events: Vec<ui.engine.HostEvent> = Vec.filled(16, EMPTY_EVENT)
+        if !win.poll_inputs(16, mut events, mut scene, mut app, ui.OutlineText {}) || app.closed { break }
+    }
+    0
+}

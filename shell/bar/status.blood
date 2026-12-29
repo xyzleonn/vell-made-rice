@@ -1,0 +1,419 @@
+/// Sound, network, Bluetooth and battery, read from the system's own tools.
+namespace bar
+
+@derive(Copy, Eq)
+pub struct Sound { percent: u64, muted: bool }
+
+@derive(Eq)
+pub enum Net {
+    Off
+    Wired
+    Wifi { name: str }
+}
+
+@derive(Copy, Eq)
+pub struct Bluetooth { on: bool, devices: u64 }
+
+@derive(Copy, Eq)
+pub struct Battery { percent: u64, charging: bool }
+
+/// What is known. A part that is missing on this computer is `.None` and not shown.
+@derive(Eq)
+pub struct Status {
+    sound: Option<Sound> = Option.None
+    net: Option<Net> = Option.None
+    bluetooth: Option<Bluetooth> = Option.None
+    battery: Option<Battery> = Option.None
+    media: Option<Media> = Option.None
+    usage: Option<u64> = Option.None     // percent of Claude's five hours
+    plans: bool = false                  // an AI tool has ever told its limits
+    codex: Option<u64> = Option.None
+    antigravity: Option<u64> = Option.None
+    vpn: Option<bool> = Option.None      // is the tunnel up
+    notes: u64 = 0                       // notifications waiting
+    updates: u64 = 0                     // packages that wait for an update
+    filming: bool = false                // the screen is recorded
+    mic: str = ""              // the apps that listen to a microphone
+    active: bool = false                 // somebody types or uses the mouse
+}
+
+/// The parts a program has to be asked for.
+@derive(Copy, Eq)
+pub enum Part {
+    Sound
+    Net
+    Bluetooth
+    Action   // changes something, says nothing
+}
+
+/// `Volume: 0.45 [MUTED]`
+pub fn parse_sound(text: str) -> Option<Sound> {
+    for line in text.lines() {
+        if !line.starts_with("Volume: ") { continue }
+        let words = line.split(" ")
+        if words.len() < 2 { return .None }
+        let n = std.num.parse_f64(words[1]) catch { Malformed { .. } => return .None }
+        if !(n >= 0.0 && n < 100.0) { return .None }
+        return .Some(Sound { percent: (n * 100.0 + 0.5).to_u64(), muted: line.contains("[MUTED]") })
+    }
+    .None
+}
+
+/// The fields of a line of `nmcli -t`: divided by colons, a colon in a name is `\:`.
+fn fields(line: str) -> Vec<str> {
+    let out: Vec<str> = []
+    let now = ""
+    let escaped = false
+    for c in line.chars() {
+        if !escaped && c == 92 { escaped = true; continue }
+        if !escaped && c == 58 { out.push(now.clone()); now = ""; continue }
+        std.text.push_char(mut now, c)
+        escaped = false
+    }
+    out.push(now)
+    out
+}
+
+/// `nmcli -t -f TYPE,STATE,CONNECTION device`. A cable counts more than Wi-Fi.
+pub fn parse_net(text: str) -> Option<Net> {
+    let best: Option<Net> = .None
+    for line in text.lines() {
+        let f = fields(line)
+        if f.len() < 3 { continue }
+        if best is .None { best = .Some(Net.Off) }
+        if !(f[1] == "connected" || f[1].starts_with("connected ")) { continue }
+        if f[0] == "ethernet" { return .Some(Net.Wired) }
+        if f[0] == "wifi" { best = .Some(Net.Wifi { name: f[2].clone() }) }
+    }
+    best
+}
+
+/// `bluetoothctl show`, then `bluetoothctl devices Connected`
+pub fn parse_bluetooth(text: str) -> Option<Bluetooth> {
+    let found = false
+    let on = false
+    let devices: u64 = 0
+    for line in text.lines() {
+        let l = line.trim()
+        if l.starts_with("Powered: ") { found = true; on = l == "Powered: yes" }
+        if l.starts_with("Device ") { devices += 1 }
+    }
+    if found { .Some(Bluetooth { on: on, devices: devices }) } else { .None }
+}
+
+fn small(path: str) -> str needs { std.sys.Fs } {
+    let text = std.sys.Fs.read_text(path) catch {
+        std.sys.IoError { .. } => return ""
+        Malformed { .. } => return ""
+    }
+    text.trim().clone()
+}
+
+/// The computer's own battery, not that of a mouse. `root` is /sys/class/power_supply.
+pub fn read_battery(root: str) -> Option<Battery> needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return .None }
+    for e in all {
+        let dir = "$root/${e.name}"
+        if small("$dir/type") != "Battery" || small("$dir/scope") == "Device" { continue }
+        let n = std.num.parse_u64(small("$dir/capacity")) catch {
+            Malformed { .. } => continue
+            std.Overflow { .. } => continue
+        }
+        return .Some(Battery { percent: std.num.min(n, 100), charging: small("$dir/status") == "Charging" })
+    }
+    .None
+}
+
+/// The program for each part, with its arguments.
+pub struct Commands { sound: Vec<str>, net: Vec<str>, bluetooth: Vec<str> }
+
+pub fn Commands.system() -> Commands {
+    Commands {
+        sound: ["env", "LC_ALL=C", "wpctl", "get-volume", "@DEFAULT_AUDIO_SINK@"]
+        net: ["env", "LC_ALL=C", "nmcli", "-t", "-f", "TYPE,STATE,CONNECTION", "device"]
+        bluetooth: ["sh", "-c", "bluetoothctl show && bluetoothctl devices Connected"]
+    }
+}
+
+/// A program that takes longer is ended.
+const PATIENCE: u64 = 3_000_000_000
+
+fn start(words: Vec<str>) -> std.sys.IoChild needs { std.sys.Process } fails { std.sys.IoError } {
+    let cmd = std.sys.command(words[0])
+    for i in 1..words.len() { cmd.args.push(words[i].clone()) }
+    std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Null, stdout: .Capture, stderr: .Null, own_group: true, reset_sigpipe: true })?
+}
+
+/// Reads what is there. False once nothing more can come.
+fn read_now(mut c: std.sys.IoChild, mut into: std.bytes.Bytes) -> bool {
+    loop {
+        let n = c.read_stdout_within(mut into, 0) catch {
+            std.sys.IoError { kind, .. } => return kind is .TimedOut || kind is .WouldBlock
+        }
+        if n == 0 { return false }
+    }
+}
+
+linear struct Job { part: Part, child: std.sys.IoChild, since: u64, text: std.bytes.Bytes }
+
+/// The programs that run right now. Nothing here waits for one.
+pub linear struct Tools {
+    commands: Commands
+    jobs: Vec<Job>
+    again: Vec<Part>    // asked for while the same one was running
+    failed: Vec<Part>   // could not be started
+}
+
+pub fn Tools.new(move commands: Commands) -> Tools {
+    Tools { commands: commands, jobs: Vec.new_linear(), again: [], failed: [] }
+}
+
+pub fn Tools.ask(mut t: Tools, part: Part) needs { std.sys.Process, std.sys.Clock } {
+    for j in t.jobs.view_linear() {
+        if j.part == part {
+            if !t.again.contains(part) { t.again.push(part) }
+            return
+        }
+    }
+    let words = match part {
+        .Sound => t.commands.sound.clone()
+        .Net => t.commands.net.clone()
+        .Bluetooth => t.commands.bluetooth.clone()
+        .Action => return
+    }
+    t.begin(part, words)
+}
+
+/// Runs a command that changes something, for example the volume. Afterwards the sound is read again.
+/// False if the last one is still running.
+pub fn Tools.act(mut t: Tools, words: Vec<str>) -> bool needs { std.sys.Process, std.sys.Clock } {
+    for j in t.jobs.view_linear() { if j.part == .Action { return false } }
+    t.begin(.Action, words)
+    true
+}
+
+fn Tools.begin(mut t: Tools, part: Part, words: Vec<str>) needs { std.sys.Process, std.sys.Clock } {
+    let child = start(words) catch { std.sys.IoError { .. } => { t.failed.push(part); return } }
+    t.jobs.push_linear(Job { part: part, child: child, since: std.sys.Clock.now(), text: std.bytes.Bytes.new() })
+}
+
+fn put(mut s: Status, part: Part, text: str) -> bool {
+    match part {
+        .Sound => { let v = parse_sound(text); if s.sound == v { return false }; s.sound = v }
+        .Net => { let v = parse_net(text); if s.net == v { return false }; s.net = v }
+        .Bluetooth => { let v = parse_bluetooth(text); if s.bluetooth == v { return false }; s.bluetooth = v }
+        .Action => return false
+    }
+    true
+}
+
+/// Takes in what has arrived. True if something is different now.
+pub fn Tools.collect(mut t: Tools, mut s: Status) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let different = false
+    for p in std.mem.take(mut t.failed) { if put(mut s, p, "") { different = true } }
+    let now = std.sys.Clock.now()
+    let left: Vec<Job> = Vec.new_linear()
+    while !t.jobs.is_empty_linear() {
+        let .Ok(job) = try t.jobs.pop_linear() else { break }
+        let more = read_now(mut job.child, mut job.text)
+        if more && now - job.since < PATIENCE { left.push_linear(move job); continue }
+        let Job { part, child, since: _, text } = move job
+        child.abort()
+        if part == .Action && !t.again.contains(.Sound) { t.again.push(.Sound) }
+        let answer = if more { "" } else { text.to_str() catch { Malformed { .. } => "" } }
+        if put(mut s, part, answer) { different = true }
+    }
+    std.Vec.drain_with(std.mem.replace(mut t.jobs, move left)) { move j => let Job { child, .. } = move j; child.abort() }
+    for p in std.mem.take(mut t.again) { t.ask(p) }
+    different
+}
+
+pub fn Tools.close(move t: Tools) needs { std.sys.Process } {
+    let Tools { jobs, .. } = move t
+    std.Vec.drain_with(move jobs) { move j => let Job { child, .. } = move j; child.abort() }
+}
+
+/// A program that prints a line whenever something changes, such as `pactl subscribe`.
+pub linear struct Watcher {
+    words: Vec<str>
+    child: Option<std.sys.IoChild>
+    next: u64   // not started again before
+    ended: bool = false
+    only: Vec<str>             // if not empty, only lines with one of these count
+    held: std.bytes.Bytes      // the start of a line
+}
+
+const RESTART: u64 = 5_000_000_000
+
+pub fn Watcher.new(move words: Vec<str>) -> Watcher { Watcher.only(words, []) }
+
+/// A program that also reports things of no interest, such as who asks it.
+pub fn Watcher.only(move words: Vec<str>, move only: Vec<str>) -> Watcher {
+    Watcher { words: words, child: .None, next: 0, only: only, held: std.bytes.Bytes.new() }
+}
+
+fn Watcher.counts(mut w: Watcher, got: [u8]) -> bool {
+    if w.only.is_empty() { return !got.is_empty() }
+    w.held.push_bytes(got)
+    let yes = false
+    for line in take_lines(mut w.held) {
+        for wanted in w.only { if line.contains(wanted) { yes = true } }
+    }
+    yes
+}
+
+fn Watcher.keep(mut w: Watcher, move c: std.sys.IoChild) needs { std.sys.Process } {
+    match std.mem.replace(mut w.child, .Some(move c)) {
+        .Some(old) => old.abort()
+        .None => ()
+    }
+}
+
+/// True if it printed something since the last call, or runs again and may have missed something.
+pub fn Watcher.changed(mut w: Watcher) -> bool needs { std.sys.Process, std.sys.Clock } {
+    let now = std.sys.Clock.now()
+    match std.mem.take(mut w.child) {
+        .Some(c) => {
+            let text = std.bytes.Bytes.new()
+            if read_now(mut c, mut text) { w.keep(move c) } else { c.abort(); w.next = now + RESTART; w.ended = true }
+            w.counts(text.view_of())
+        }
+        .None => {
+            let again = w.ended
+            if now >= w.next {
+                w.next = now + RESTART
+                match try start(w.words) {
+                    .Ok(c) => { w.keep(move c); w.ended = false; return again }
+                    .Err(_) => ()
+                }
+            }
+            false
+        }
+    }
+}
+
+pub fn Watcher.close(move w: Watcher) needs { std.sys.Process } {
+    let Watcher { child, .. } = move w
+    match move child {
+        .Some(c) => c.abort()
+        .None => ()
+    }
+}
+
+/// How many packages wait, written where `FEED` reads it.
+pub const LIST_COUNT: str = "\"$$HOME/.config/hypr/scripts/updates\" list | jq '(.repo|length)+(.aur|length)'"
+pub const COUNT_UPDATES: str = "$LIST_COUNT > \"$${XDG_RUNTIME_DIR:-/tmp}/rice-updates\""
+
+/// The system update in a terminal of its own, counted again afterwards.
+pub fn update_words() -> Vec<str> needs { std.sys.Env, std.sys.Fs } {
+    let terminal = read_terminal(small(home(".config/rice/settings.json")))
+    [terminal, "-e", "sh", "-c", "\"$$HOME/.config/hypr/scripts/updates\" run; $COUNT_UPDATES"]
+}
+
+/// What only programs know: the player, the notifications and who listens. The parts are divided by a `~`.
+pub const FEED: str = "playerctl metadata --format '{{status}}\n{{title}}\n{{artist}}' 2>/dev/null; echo '~'; makoctl list -j 2>/dev/null; echo '~'; makoctl history -j 2>/dev/null; echo '~'; cat \"$${XDG_RUNTIME_DIR:-/tmp}/rice-notes-gone\" 2>/dev/null; echo; echo '~'; pactl -f json list sources 2>/dev/null; echo; echo '~'; pactl -f json list source-outputs 2>/dev/null"
+
+/// Prints a line when the player or its song changes.
+pub fn player_news() -> Vec<str> { ["playerctl", "--follow", "metadata", "--format", "{{status}} {{title}} {{artist}}"] }
+
+/// Prints a line when a notification comes or goes.
+pub fn note_news() -> Vec<str> { ["gdbus", "monitor", "--session", "--dest", "org.freedesktop.Notifications"] }
+
+/// Takes in what `FEED` said.
+pub fn read_feed(text: str, mut s: Status) {
+    let parts: Vec<str> = [""]
+    for line in text.lines() {
+        if line == "~" { parts.push(""); continue }
+        let last = parts.len() - 1
+        parts[last].push(line)
+        parts[last].push("\n")
+    }
+    if parts.len() < 6 { return }
+    s.media = read_media(parts[0])
+    s.notes = read_inbox(parts[1], parts[2], parts[3]).len()
+    s.mic = listeners(parts[4], parts[5])
+}
+
+/// Is a WireGuard tunnel up? `root` is /sys/class/net.
+pub fn tunnel_up(root: str) -> bool needs { std.sys.Fs } {
+    let all = std.sys.Fs.list(root) catch { std.sys.IoError { .. } => return false }
+    for e in all {
+        if !small("$root/${e.name}/uevent").contains("DEVTYPE=wireguard") { continue }
+        // a hexadecimal number, its lowest bit says "up"
+        let flags = small("$root/${e.name}/flags")
+        for odd in ["1", "3", "5", "7", "9", "b", "d", "f"] { if flags.ends_with(odd) { return true } }
+    }
+    false
+}
+
+/// Is Threadgate, the VPN program, installed?
+fn has_threadgate() -> bool needs { std.sys.Env, std.sys.Fs } {
+    if there(home(".local/bin/threadgate")) { return true }
+    for dir in (std.sys.Env.var("PATH") ?? "").split(":") { if there("$dir/threadgate") { return true } }
+    false
+}
+
+fn whole(text: str) -> Option<u64> {
+    let n = std.num.parse_f64(text.trim().clone()) catch { std.Malformed { .. } => return .None }
+    if n >= 0.0 && n < 100000.0 { .Some((n + 0.5).to_u64()) } else { .None }
+}
+
+/// The left side's questions, one asked at a time. `gone` is the list of notifications put away.
+pub linear struct Feed { job: Option<Worker>, asked: u64, looked: u64, gone: str, renewed: Option<u64> }
+
+/// Claude Code tells its limits by itself only in a terminal, so they are asked for.
+const RENEW_NS: u64 = 300_000_000_000
+
+/// What a missed event leaves wrong is right again after this long.
+const ASK_NS: u64 = 30_000_000_000
+const LOOK_NS: u64 = 2_000_000_000
+
+pub fn Feed.new() -> Feed { Feed { job: .None, asked: 0, looked: 0, gone: "", renewed: .None } }
+
+/// Ask again at the next turn: something changed.
+pub fn Feed.soon(mut f: Feed) { f.asked = 0 }
+
+/// What stands in files: cheap enough to look at every two seconds.
+fn Feed.look(mut f: Feed, mut s: Status) needs { std.sys.Env, std.sys.Fs } {
+    let run = std.sys.Env.var("XDG_RUNTIME_DIR") ?? "/tmp"
+    let stored = limits_file()
+    let (claude, codex, antigravity) = bar_limits(stored, seconds_now())
+    s.plans = !stored.is_empty()
+    s.usage = claude
+    s.codex = codex
+    s.antigravity = antigravity
+    s.vpn = if has_threadgate() { .Some(tunnel_up("/sys/class/net")) } else { .None }
+    s.updates = whole_big(small("$run/rice-updates"))
+    let gone = small("$run/$NOTES_GONE")
+    if gone != f.gone { f.gone = gone; f.soon() }
+}
+
+/// Looks and asks when it is time or something changed, without ever waiting.
+fn Feed.poll(mut f: Feed, mut s: Status) needs { std.sys.Process, std.sys.Clock, std.sys.Env, std.sys.Fs } {
+    let now = std.sys.Clock.now()
+    if now - f.looked >= LOOK_NS { f.looked = now; f.look(mut s) }
+    if s.plans && (f.renewed is .None || now - (f.renewed ?? now) >= RENEW_NS) {
+        f.renewed = .Some(now)
+        launch([home(".config/hypr/scripts/ai-usage"), "refresh"])
+    }
+    match std.mem.replace(mut f.job, .None) {
+        .Some(w) => {
+            let running = move w
+            let more = read_now(mut running.child, mut running.got)
+            if more && now - running.since < 3_000_000_000 { stop_worker(std.mem.replace(mut f.job, .Some(move running))); return }
+            let Worker { child, asked: _, since: _, got } = move running
+            child.abort()
+            read_feed(got.to_str() catch { Malformed { .. } => "" }, mut s)
+        }
+        .None => {
+            if f.asked != 0 && now - f.asked < ASK_NS { return }
+            f.asked = now
+            stop_worker(std.mem.replace(mut f.job, begin_worker(["sh", "-c", FEED], "")))
+        }
+    }
+}
+
+pub fn Feed.close(move f: Feed) needs { std.sys.Process } {
+    let Feed { job, .. } = move f
+    stop_worker(move job)
+}

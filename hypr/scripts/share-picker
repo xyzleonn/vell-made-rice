@@ -1,0 +1,29 @@
+#!/usr/bin/env bash
+# Screen sharing: asks in the desktop shell what to share, see shell/bar/share_run.blood.
+# The portal starts this (hypr/xdph.conf, written by rice/setup) and reads the answer from the output.
+set -u
+allow=false; [[ ${1:-} != --allow-token ]] || allow=true
+dir=$(mktemp -d "${XDG_RUNTIME_DIR:-/tmp}/rice-share-XXXXXX") || exit 1
+trap 'rm -rf -- "$dir"' EXIT
+mkfifo "$dir/answer"
+
+jq -n --arg pipe "$dir/answer" --arg windows "${XDPH_WINDOW_SHARING_LIST:-}" --arg outputs "${XDPH_OUTPUT_SHARING_LIST:-}" --argjson allow "$allow" \
+    '{pipe: $pipe, windows: $windows, outputs: $outputs, allow: $allow}' > "$dir/ask"
+
+# no shell, or an older one: the window that comes with the portal
+shell="$HOME/.local/bin/rice-shell"
+if [[ ! -x $shell ]] || ! timeout 3 "$shell" share "$dir/ask" >/dev/null 2>&1; then
+    rm -rf -- "$dir"
+    exec hyprland-share-picker "$@"
+fi
+
+# The shell may end while it asks. The one that starts then knows nothing of the question.
+asked=$(pgrep -u "$UID" -o -x rice-shell) || asked=
+exec 3<> "$dir/answer"
+until read -r -t 1 -u 3 answer; do [[ -n $asked ]] && kill -0 "$asked" 2>/dev/null || break; done
+if [[ $answer == */area ]]; then
+    sleep 0.35 # until the menu is gone
+    area=$(slurp -f '%o@%X,%Y,%W,%H') || exit 0
+    answer=${answer%area}region:$area
+fi
+[[ -z $answer ]] || echo "[SELECTION]$answer"

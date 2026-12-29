@@ -1,0 +1,95 @@
+/// The measures every part shares, so that edges line up.
+namespace bar
+
+// spacing, on a grid of 4
+const TIGHT: f32 = 2.0      // between a title and the line under it
+const HALF: f32 = 4.0
+const SPACE: f32 = 8.0      // between things, and inside a panel to its edge
+const INSET: f32 = 12.0     // inside a row to its ends; as far as windows stay from the screen
+
+// corners
+const ROUND: f32 = 10.0     // the bar, dialogs, cards, fields; windows have the same
+const SOFT_ROUND: f32 = 16.0    // what lights up under the pointer
+const ROUND_MENU: f32 = 18.0    // what hangs under the bar
+
+// heights and icons
+const CONTROL: f32 = 32.0
+const ROW: f32 = 44.0
+const ICON: f32 = 18.0
+const ICON_LIST: f32 = 20.0
+
+// text
+const SMALL_PT: f32 = 13.0
+const TEXT_PT: f32 = 14.0
+const BAR_PT: f32 = 15.0
+const FIELD_PT: f32 = 16.0
+
+const LINE: f32 = 2.0       // every frame
+
+// Vell's grays, as alphas of the text color. Colors mix in linear light here, so these are smaller
+// than the ones in its style sheet, and black needs others than a panel.
+const HOVER: f32 = 0.011        // on a panel: 7 %
+const PICKED: f32 = 0.021       // 11 %
+const HAIR: f32 = 0.013         // 8 %
+const STRONG: f32 = 0.043       // 18 %
+const BAR_HOVER: f32 = 0.006    // the same, on black
+const BAR_PICKED: f32 = 0.013
+const BAR_HAIR: f32 = 0.02      // as strong as the line around a window: the wallpaper is dark too
+
+/// A panel that has not risen yet. Not zero: the library gives no focus to what cannot be seen at all,
+/// and then the first letters typed into a new panel are lost.
+const UNSEEN: f32 = 0.004
+
+/// The plate of a panel that has come in by `open`, growing out of the point (`x`, `y`) of itself.
+fn plate_of(l: Look, open: f32, x: f32, y: f32, round: f32) -> ui.Style {
+    ui.Style { scale: 0.92 + 0.08 * open, opacity: std.num.clamp(open * 1.4, UNSEEN, 1.0), anchor_x: x, anchor_y: y, bg: .Some(l.raised), radius: round, border: .Some(l.text.with_alpha(HAIR)), border_w: LINE }
+}
+
+/// What hangs under the bar.
+fn menu_plate(l: Look, open: f32, x: f32) -> ui.Style { plate_of(l, open, x, 0.0, ROUND_MENU) }
+
+/// What stands in the middle of the screen.
+fn dialog_plate(l: Look, open: f32, y: f32) -> ui.Style { plate_of(l, open, 0.5, y, ROUND) }
+
+/// A row or key: gray under the pointer, a little more so while chosen.
+fn soft(l: Look, here: bool) -> ui.Style {
+    ui.Style { radius: SOFT_ROUND, bg: if here { .Some(l.text.with_alpha(PICKED)) } else { .None }, hover_bg: .Some(l.text.with_alpha(if here { PICKED } else { HOVER })), pressed_opacity: .Some(0.6), animate: true }
+}
+
+/// The hairline between two parts.
+fn rule<Msg>(key: str, l: Look, wide: ui.Sizing, mut v: ui.View<Msg>) {
+    let line = v.style(ui.Style { bg: .Some(l.text.with_alpha(HAIR)) })
+    v.row(key, ui.Box { w: wide, h: .Fixed(1.0), style: line }) { mut _v => }
+}
+
+const TOGGLE_W: f32 = 30.0
+const TOGGLE_H: f32 = 18.0
+
+/// Every switch: white with a black knob while on. The caller says what a click does.
+fn toggle<Msg>(l: Look, key: str, on: bool, mut v: ui.View<Msg>) {
+    let dot = TOGGLE_H - 6.0
+    let at = std.num.clamp(v.spring("toggle-$key", if on { 1.0 } else { 0.0 }, ui.motion.SWIFT), 0.0, 1.0)
+    let track = v.style(ui.Style { bg: .Some(if on { l.text } else { l.text.with_alpha(STRONG) }), radius: TOGGLE_H / 2.0 })
+    let knob = v.style(ui.Style { bg: .Some(if on { l.surface } else { l.muted }), radius: dot / 2.0 })
+    v.row("toggle", ui.Box { w: .Fixed(TOGGLE_W), h: .Fixed(TOGGLE_H), align: .Center, pad: ui.Insets.xy(3.0, 0.0), style: track }) { mut v =>
+        let way = (TOGGLE_W - TOGGLE_H) * at
+        if way >= 0.5 { v.row("way", ui.Box { w: .Fixed(way), h: .Fixed(1.0) }) { mut _v => } }
+        v.row("knob", ui.Box { w: .Fixed(dot), h: .Fixed(dot), style: knob }) { mut _v => }
+    }
+}
+
+// entrances
+
+/// How far the part `name` of a panel that opens has risen, from 0 to 1 and a little past it. `after`
+/// is how far the part before it is (1 for the first), so that they follow each other.
+fn rise<Msg>(mut v: ui.View<Msg>, name: str, after: f32, begun: bool) -> f32 {
+    v.spring(name, if begun && after > 0.18 { 1.0 } else { 0.0 }, ui.motion.MORPH)
+}
+
+/// The look of a part that is that far.
+fn risen<Msg>(mut v: ui.View<Msg>, at: f32) -> ui.StyleId {
+    v.style(ui.Style { opacity: std.num.clamp(at, 0.0, 1.0), scale: 0.88 + 0.12 * at, anchor_y: 0.0 })
+}
+
+/// The left edge of a panel `wide` wide, centred under `at` and kept on the screen.
+pub fn under(at: f32, wide: f32, screen: f32) -> f32 { std.num.max(EDGE, std.num.min(at - wide / 2.0, screen - wide - EDGE)) }

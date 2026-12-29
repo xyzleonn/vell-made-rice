@@ -1,0 +1,393 @@
+/// The launcher: what it lists for a search, and what a key does. No windows and no processes in here.
+namespace bar
+
+pub struct Sum { text: str, copy: str, hint: str }
+
+@derive(Eq)
+pub enum Act {
+    App { id: str }
+    Window { address: str }
+    Copy { text: str }
+    Open { path: str }
+    AllFiles
+    Order { ask: Ask }           // as from outside
+    Leave { what: Leave }
+    Run { words: Vec<str> }
+    End { key: str, name: str, force: bool }   // a running app
+}
+
+/// `icon` is the name of an app icon, `glyph` a sign to draw without one. With `sure`, a question, it takes a second Enter.
+@derive(Eq)
+pub struct Row { section: str, title: str, hint: str, icon: str, glyph: str, act: Act, sure: str = "" }
+
+@derive(Eq)
+pub enum Key {
+    Begin                 // the window is there
+    Typed { text: str }
+    Up
+    Down
+    PageUp
+    PageDown
+    Enter
+    Folder
+    Escape
+    Pick { at: u64 }
+    Point { at: u64 }     // the pointer moved onto a row
+    Wheel { by: f32 }
+    Nothing
+}
+
+/// Rows that are in view, if the screen is high enough.
+const SHOWN: u64 = 9
+const APPS_SHOWN: u64 = 8
+const WINDOWS_SHOWN: u64 = 4
+const FILES_SHOWN: u64 = 5
+/// Hits that are kept.
+pub const HITS: u64 = 80
+
+pub struct Launcher {
+    look: Look
+    home: str
+    apps: Vec<App>
+    recent: Vec<str>
+    windows: Vec<Win>
+    files: bool                  // only files
+    emoji: bool                  // only emoji and symbols
+    signs: Vec<Sign>
+    q: str                       // as typed
+    hits: Vec<Hit>
+    searching: bool              // fd has not answered yet
+    sum: Option<Sum>
+    list: Vec<Row>
+    chosen: u64
+    moved: bool                  // chosen by hand
+    top: u64                     // the first row in view
+    height: f32                  // of the screen
+    rolled: f32                  // of the wheel, less than a row
+    todo: Option<Act>
+    actions: Vec<Offer>
+    settings: Vec<Offer>
+    running: Option<Vec<Crowd>>  // read once somebody wants to end one
+    armed: Option<Act>           // waits for the second Enter
+    armed_at: u64
+    now: u64
+    closing: bool
+    icons: Map<str, ui.ImageId>
+    begun: bool                  // the first picture is out, so the panel may rise
+    blink: ui.FieldBlink         // of the caret
+}
+
+pub fn Launcher.new(look: Look, home: str, apps: Vec<App>, recent: Vec<str>, windows: Vec<Win>, files: bool) -> Launcher {
+    let l = Launcher {
+        look: look, home: home.clone(), apps: apps.clone(), recent: recent.clone(), windows: windows.clone(), files: files, emoji: false, signs: []
+        q: "", hits: [], searching: false, sum: .None, list: [], chosen: 0, moved: false, top: 0, height: 1080.0, rolled: 0.0, todo: .None, actions: actions(), settings: setting_offers(), running: .None, armed: .None, armed_at: 0, now: 0, closing: false, icons: Map.new(), begun: false, blink: ui.FieldBlink {}
+    }
+    l.list = l.rows()
+    l
+}
+
+/// An emoji or a symbol, with its name and what people type for it.
+@derive(std.Json)
+pub struct Sign { text: str = "", name: str = "", words: str = "" }
+
+/// Emoji that are listed at most.
+const SIGNS_SHOWN: u64 = 200
+
+/// Emoji and symbols, nothing else.
+pub fn Launcher.only_emoji(mut l: Launcher) {
+    l.emoji = true
+    l.files = false
+    l.sum = .None
+    l.moved = false
+    l.renew()
+}
+
+/// What the emoji script printed.
+pub fn Launcher.take_emoji(mut l: Launcher, line: str) {
+    l.signs = std.json.decode<Vec<Sign>>(line) catch { std.json.Bad { .. } => return }
+    l.renew()
+}
+
+/// Those with a word that starts with the search come first.
+fn sign_rows(l: Launcher) -> Vec<Row> {
+    let q = l.search()
+    let first: Vec<Row> = []
+    let then: Vec<Row> = []
+    for s in l.signs {
+        if first.len() == SIGNS_SHOWN { break }
+        let all = std.text.lower("${s.name} ${s.words}")
+        if !all.contains(q) && s.text != q { continue }
+        let row = Row { section: "Emoji and symbols", title: s.name.clone(), hint: "", icon: s.text.clone(), glyph: "", act: .Copy { text: s.text.clone() } }
+        if q.is_empty() || all.starts_with(q) || all.contains(" $q") { first.push(row) } else if then.len() < SIGNS_SHOWN { then.push(row) }
+    }
+    for r in then { if first.len() < SIGNS_SHOWN { first.push(r.clone()) } }
+    first
+}
+
+/// The search without what does not count.
+pub fn Launcher.search(l: Launcher) -> str { std.text.lower(l.q.trim().clone()) }
+
+/// True if there should be files for this search.
+pub fn Launcher.wants_files(l: Launcher) -> bool {
+    if l.emoji { return false }
+    let n: u64 = 0
+    for _ in l.search().chars() { n += 1 }
+    n > 1 || l.files && n > 0
+}
+
+/// True if this may be a sum, a unit, a date or a time.
+pub fn Launcher.wants_sum(l: Launcher) -> bool {
+    if l.files || l.emoji { return false }
+    let q = l.search()
+    if q.contains("π") || q.contains("pi") { return true }
+    for i in 0..q.len() { if std.text.is_ascii_digit(q.byte(i)) { return true } }
+    for w in ["time", "uhrzeit", "zeit", "days", "tage", "today", "heute", "tomorrow", "morgen", "yesterday", "gestern", "in", "vor"] {
+        if q.starts_with("$w ") { return true }
+    }
+    false
+}
+
+/// True if it has to be found out which apps run.
+pub fn Launcher.wants_running(l: Launcher) -> bool { !l.files && !l.emoji && l.running is .None && end_words(l.search()) is .Some(_) }
+
+/// What `rice-shell load apps` printed.
+pub fn Launcher.take_running(mut l: Launcher, text: str) {
+    l.running = .Some(if read_sample(text) is .Some(s) { crowds_of(s, l.apps) } else { [] })
+    l.renew()
+}
+
+/// True if the row `at` waits for the second Enter.
+pub fn Launcher.is_armed(l: Launcher, at: u64) -> bool {
+    if at != l.chosen || at >= l.list.len() { return false }
+    if l.armed is .Some(a) { a == l.list[at].act } else { false }
+}
+
+/// Time passes. True if something has to be drawn again.
+pub fn Launcher.tick(mut l: Launcher, now: u64) -> bool {
+    l.now = now
+    if l.armed is .None || now - l.armed_at <= TASK_ARMED { return false }
+    l.armed = .None
+    true
+}
+
+/// A line of `rice-shell calc`. `.None` if it belongs to another search, or only says that this one is done.
+pub fn parse_sum(line: str, asked: str) -> Option<Sum> {
+    let raw = std.json.decode<RawSum>(line) catch { std.json.Bad { .. } => return .None }
+    if raw.r#for != asked || raw.text.is_empty() { return .None }
+    .Some(Sum { text: raw.text.clone(), copy: raw.copy.clone(), hint: raw.hint.clone() })
+}
+
+@derive(std.Json)
+struct RawSum { r#for: str = "", text: str = "", copy: str = "", hint: str = "" }
+
+/// The icon of the app a window belongs to.
+fn window_icon(l: Launcher, class: str) -> str {
+    let low = std.text.lower(class)
+    if low.is_empty() { return "" }
+    for a in l.apps { if std.text.lower(a.class) == low || std.text.lower(a.id) == low { return a.icon.clone() } }
+    for a in l.apps { if std.text.lower(a.id).ends_with(".$low") { return a.icon.clone() } }
+    low
+}
+
+fn hit_row(h: Hit) -> Row {
+    Row { section: "Files", title: h.name.clone(), hint: h.folder.clone(), icon: "", glyph: if h.dir { "folder" } else { "file" }, act: .Open { path: h.path.clone() } }
+}
+
+/// The hits that still fit while newer ones are on their way.
+fn still_fitting(l: Launcher) -> Vec<Hit> {
+    let words = search_words(l.q, l.home)
+    let out: Vec<Hit> = []
+    if words.is_empty() { return out }
+    for h in l.hits {
+        let low = std.text.lower(short_path(h.path, l.home))
+        let fits = for w in words { if !low.contains(w) { break false } } else { true }
+        if fits { out.push(h.clone()) }
+    }
+    out
+}
+
+pub fn Launcher.rows(l: Launcher) -> Vec<Row> {
+    if l.emoji { return sign_rows(l) }
+    let out: Vec<Row> = []
+    let hits = still_fitting(l)
+    if l.files {
+        for h in hits { out.push(hit_row(h)) }
+        return out
+    }
+    let q = l.search()
+    if l.sum is .Some(s) {
+        out.push(Row { section: "Calculator", title: s.text.clone(), hint: s.hint.clone(), icon: "", glyph: "calculator", act: .Copy { text: s.copy.clone() } })
+    }
+    if end_words(q) is .Some((force, name)) { if l.running is .Some(all) { for r in end_rows(all, name, force) { out.push(r.clone()) } } }
+    let apps: Vec<Row> = []
+    let app_rate = NO_FIT
+    for f in find_apps(l.apps, l.recent, q) {
+        if !q.is_empty() && apps.len() == APPS_SHOWN { break }
+        app_rate = std.num.min(app_rate, f.rate)
+        let a = l.apps[f.at].clone()
+        apps.push(Row { section: "Apps", title: a.name.clone(), hint: if a.generic == a.name { "" } else { a.generic.clone() }, icon: a.icon.clone(), glyph: "layout-grid", act: .App { id: a.id.clone() } })
+    }
+    if q.is_empty() { for r in apps { out.push(r.clone()) }; return out }
+
+    let rated: Vec<Found> = []
+    for i in 0..l.windows.len() {
+        let r = rate(l.windows[i].title, l.windows[i].class, q)
+        if r < NO_FIT { rated.push(Found { at: i, rate: r }) }
+    }
+    std.sort.sort_by_key(mut rated) { f => (f.rate, f.at) }
+    let windows: Vec<Row> = []
+    for f in rated {
+        if windows.len() == WINDOWS_SHOWN { break }
+        let w = l.windows[f.at].clone()
+        windows.push(Row { section: "Open windows", title: w.title.clone(), hint: w.space.clone(), icon: window_icon(l, w.class), glyph: "app-window", act: .Window { address: w.address.clone() } })
+    }
+    let (acts, act_rate) = fit_offers(l.actions, q)
+    let (sets, set_rate) = fit_offers(l.settings, q)
+    let act_rows: Vec<Row> = []
+    for o in acts { act_rows.push(offer_row("Actions", o)) }
+    let set_rows: Vec<Row> = []
+    for o in sets { set_rows.push(offer_row("Settings", o)) }
+    // the group with the best hit first, of equal ones in this order
+    let groups: [(u64, Vec<Row>); 4] = [(app_rate, apps), (if rated.is_empty() { NO_FIT } else { rated[0].rate }, windows), (act_rate, act_rows), (set_rate, set_rows)]
+    for want in 0..=NO_FIT { for (r, rows) in groups { if r == want { for one in rows { out.push(one.clone()) } } } }
+    for i in 0..std.num.min(hits.len(), FILES_SHOWN) { out.push(hit_row(hits[i])) }
+    if hits.len() > FILES_SHOWN {
+        out.push(Row { section: "Files", title: "All files with \"${l.q.trim()}\"", hint: "", icon: "", glyph: "file-search", act: .AllFiles })
+    }
+    out
+}
+
+/// What to say when there are no rows.
+pub fn Launcher.empty_text(l: Launcher) -> str {
+    if l.files && l.search().is_empty() { return "Type to search files and folders." }
+    if l.searching || l.wants_running() { "Searching…" } else { "Nothing found." }
+}
+
+/// Where the panel starts.
+pub fn Launcher.above(l: Launcher) -> f32 { if l.height < 700.0 { l.height / 12.0 } else { l.height / 5.0 } }
+
+/// How many rows are in view: as many as fit below the field, with their headings.
+pub fn Launcher.shown(l: Launcher) -> u64 {
+    let room = l.height - l.above() - FIELD_H - 2.0 * 8.0 - 1.0 - 12.0
+    let section = ""
+    for r in l.list { if r.section != section { section = r.section.clone(); room -= HEAD_H } }
+    let n: u64 = 1
+    while n < SHOWN && (n + 1).to_f32() * ROW_H <= room { n += 1 }
+    n
+}
+
+/// True if the screen has another height than before.
+pub fn Launcher.set_height(mut l: Launcher, height: f32) -> bool {
+    if height == l.height || height <= 0.0 { return false }
+    l.height = height
+    l.keep_in_view()
+    true
+}
+
+fn Launcher.keep_in_view(mut l: Launcher) {
+    let shown = l.shown()
+    if l.chosen < l.top { l.top = l.chosen }
+    if l.chosen >= l.top + shown { l.top = l.chosen + 1 - shown }
+    if l.list.len() <= shown { l.top = 0 } else if l.top > l.list.len() - shown { l.top = l.list.len() - shown }
+}
+
+/// Something has arrived. A row that was chosen by hand stays chosen.
+fn Launcher.renew(mut l: Launcher) {
+    let before: Option<Act> = if l.moved && l.chosen < l.list.len() { .Some(l.list[l.chosen].act.clone()) } else { .None }
+    l.list = l.rows()
+    let found = false
+    if before is .Some(act) {
+        for i in 0..l.list.len() { if !found && l.list[i].act == act { l.chosen = i; found = true } }
+    }
+    if !found { l.chosen = 0; l.moved = false; l.top = 0 }
+    l.keep_in_view()
+}
+
+fn Launcher.restart(mut l: Launcher) {
+    l.sum = .None
+    l.moved = false
+    l.armed = .None
+    l.rolled = 0.0
+    l.searching = l.wants_files()
+    if !l.searching { l.hits = [] }
+    l.renew()
+}
+
+/// A line of the calculator.
+pub fn Launcher.take_sum(mut l: Launcher, line: str) {
+    if parse_sum(line, l.q) is .Some(s) { l.sum = .Some(Sum { text: s.text.clone(), copy: s.copy.clone(), hint: s.hint.clone() }); l.renew() }
+}
+
+/// What `fd` found for `asked`.
+pub fn Launcher.take_hits(mut l: Launcher, asked: str, hits: Vec<Hit>) {
+    if asked != l.q { return }
+    l.hits = hits.clone()
+    l.searching = false
+    l.renew()
+}
+
+fn Launcher.choose(mut l: Launcher, at: u64) {
+    if at != l.chosen { l.armed = .None }
+    l.chosen = at
+    l.moved = true
+    l.keep_in_view()
+}
+
+fn Launcher.enter(mut l: Launcher, folder: bool) {
+    if l.chosen >= l.list.len() { return }
+    let act = l.list[l.chosen].act.clone()
+    match act {
+        .AllFiles => { l.only_files(); return }
+        .Copy { text } => { if text.is_empty() { return } }
+        .Open { path } => {
+            if folder {
+                let up = std.path.parent(path) catch { NotFound { .. } => return }
+                act = .Open { path: up }
+            }
+        }
+        _ => ()
+    }
+    if !l.list[l.chosen].sure.is_empty() {
+        if !l.is_armed(l.chosen) { l.armed = .Some(act); l.armed_at = l.now; l.moved = true; return }
+        if l.now - l.armed_at < TASK_TWICE { return }     // a double click
+    }
+    l.todo = .Some(act)
+    l.closing = true
+}
+
+/// The same search, but nothing except files.
+pub fn Launcher.only_files(mut l: Launcher) {
+    l.files = true
+    l.sum = .None
+    l.moved = false
+    l.renew()
+}
+
+const WHEEL_ROW: f32 = 44.0
+
+pub fn Launcher.press(mut l: Launcher, key: Key) {
+    let n = l.list.len()
+    let shown = l.shown()
+    match key {
+        .Typed { text } => { if text != l.q { l.q = text.clone(); l.restart() } }
+        .Up => { if n > 0 { l.choose(if l.chosen == 0 { n - 1 } else { l.chosen - 1 }) } }
+        .Down => { if n > 0 { l.choose(if l.chosen + 1 >= n { 0 } else { l.chosen + 1 }) } }
+        .PageUp => { if n > 0 { l.choose(if l.chosen < shown { 0 } else { l.chosen - shown }) } }
+        .PageDown => { if n > 0 { l.choose(std.num.min(l.chosen + shown, n - 1)) } }
+        .Enter => l.enter(false)
+        .Folder => l.enter(true)
+        .Escape => l.closing = true
+        .Pick { at } => { if at < n { l.choose(at); l.enter(false) } }
+        .Point { at } => if at < n && at != l.chosen { l.chosen = at; l.moved = true; l.armed = .None }
+        .Wheel { by } => {
+            l.rolled += by
+            while l.rolled >= WHEEL_ROW { l.rolled -= WHEEL_ROW; if l.top + shown < n { l.top += 1 } }
+            while l.rolled <= -WHEEL_ROW { l.rolled += WHEEL_ROW; if l.top > 0 { l.top -= 1 } }
+            // the chosen row comes along
+            if l.chosen < l.top { l.chosen = l.top; l.moved = true }
+            if l.chosen >= l.top + shown { l.chosen = l.top + shown - 1; l.moved = true }
+        }
+        .Begin => l.begun = true
+        .Nothing => ()
+    }
+}

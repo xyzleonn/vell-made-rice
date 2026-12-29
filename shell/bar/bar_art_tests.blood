@@ -1,0 +1,29 @@
+namespace bar
+
+test "every bar icon has a picture for every size" {
+    for at in 0..ART_COUNT {
+        assert art_18(at).len() == 18 * 18 * 2
+        assert art_20(at).len() == 20 * 20 * 2
+        assert art_36(at).len() == 36 * 36 * 2
+    }
+}
+
+test "coverage becomes the ink's alpha" {
+    assert art_pixels("00ff80", 1, 2, 3) == [1u8, 2, 3, 0, 1, 2, 3, 255, 1, 2, 3, 128]
+}
+
+test "each screen scale gets its pictures" {
+    let (px, pt) = art_size(1.0)
+    assert px == 18 && pt == 18.0
+    let (small, wide) = art_size(0.8333333)
+    assert small == 20 && wide == 20.0
+    let (large, same) = art_size(2.0)
+    assert large == 36 && same == 18.0
+}
+
+test "every icon the shell asks for exists" {
+    for name in ["arch", "volume-x", "wifi-off", "bluetooth-connected", "battery-warning", "bell-full", "bell-off", "gauge", "gate", "gate-full", "mic", "update", "moon", "coffee", "settings", "lock", "sleep", "rotate-cw", "power", "monitor", "keyboard", "clipboard", "heart", "heart-full", "lyrics", "chevron-down", "chevron-left", "chevron-right", "speaker", "folder", "file", "calculator", "layout-grid", "app-window", "file-search", "search", "image", "log-out", "music", "plus", "close", "palette", "command", "skip-back", "skip-forward", "play", "pause"] {
+        assert !icon_shapes(name).is_empty()
+    }
+    assert icon_shapes("no such icon").is_empty()
+}

@@ -1,0 +1,39 @@
+#!/bin/sh
+# Starts the Blood desktop shell (bar, panels, wallpaper, services, polkit, share picker), or restarts it.
+# Windows stay open. One at a time: two restarts at once would start two shells.
+exec 9> "${XDG_RUNTIME_DIR:?}/rice-restart"
+flock -n 9 || exit 0
+# Stop any running Quickshell session instance.
+tries=0
+while pids=$(qs list -j 2>/dev/null | jq -r '.[].pid' 2>/dev/null) && [ -n "$pids" ]; do
+    tries=$((tries + 1))
+    # shellcheck disable=SC2086
+    if [ $tries -gt 30 ]; then kill -9 $pids; elif [ $((tries % 10)) = 1 ]; then kill $pids; fi 2>/dev/null
+    [ $tries -lt 40 ] || break
+    sleep 0.1
+done
+tries=0
+while pkill -u "$(id -u)" -x qs 2>/dev/null; do
+    tries=$((tries + 1))
+    [ $tries -lt 20 ] || { pkill -9 -u "$(id -u)" -x qs; break; }
+    sleep 0.1
+done
+tries=0
+while pkill -u "$(id -u)" -x rice-shell 2>/dev/null; do
+    tries=$((tries + 1))
+    [ $tries -lt 20 ] || { pkill -9 -u "$(id -u)" -x rice-shell; break; }
+    sleep 0.1
+done
+pkill -u "$(id -u)" -x mako 2>/dev/null
+# it counts its notifications from 1 again
+rm -f "$XDG_RUNTIME_DIR/rice-notes-gone"
+if [ -x "$HOME/.local/bin/rice-shell" ]; then
+    if command -v mako >/dev/null; then
+        setsid -f mako >/dev/null 2>&1 9>&-
+    fi
+    setsid -f "$(dirname "$0")/blood-shell" >/dev/null 2>&1 9>&-
+elif [ -f "$HOME/.config/quickshell/shell.qml" ] && command -v qs >/dev/null; then
+    setsid -f qs >/dev/null 2>&1 9>&-
+fi
+# until the new one is on the list
+sleep 0.5

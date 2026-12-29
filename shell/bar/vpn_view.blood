@@ -1,0 +1,124 @@
+/// How the VPN panel looks.
+namespace bar
+
+fn pill(label: str, key: str, msg: Vpn, live: bool, strong: bool, l: Look, mut v: ui.View<Vpn>) {
+    let rest = if live { 1.0 } else { 0.4 }
+    let plate = v.style(ui.Style { radius: 15.0, bg: .Some(if strong { l.text } else { l.text.with_alpha(HOVER) }), hover_bg: .Some(if strong { l.text } else { l.text.with_alpha(if live { PICKED } else { HOVER }) }), border: .Some(l.text.with_alpha(if strong { 0.0 } else { HAIR })), border_w: LINE, opacity: rest, hover_opacity: .Some(if strong && live { 0.88 } else { rest }), pressed_opacity: .Some(if live { 0.6 } else { rest }) })
+    let words = words_style(mut v, if strong { l.surface } else { l.text })
+    v.row(key, ui.Box { w: .Hug, h: .Fixed(30.0), align: .Center, justify: .Center, pad: ui.Insets.xy(14.0, 0.0), style: plate }) { mut v =>
+        if live { v.on_click(msg) }
+        v.text("label", label, words)
+    }
+}
+
+const GRAPH_H: f32 = 36.0
+
+/// One direction: its name, the rate now, and the last seconds as a line.
+fn graph(name: str, seen: Vec<u64>, total: u64, ink: ui.Color, l: Look, mut v: ui.View<Vpn>) {
+    let strong = words_style(mut v, l.text)
+    let right = small_style(mut v, l.muted, true)
+    let now = if seen.is_empty() { 0 } else { seen[seen.len() - 1] }
+    let top: u64 = 20000                // quiet lines do not fill the graph
+    for n in 0u64..seen.len() { top = std.num.max(top, seen[n]) }
+    let wide = PAGE_WIDE - 2.0 * SPACE
+    let values = seen.clone()
+    v.col(name, ui.Box { h: .Hug, gap: HALF }) { mut v =>
+        v.row("words", ui.Box { h: .Fixed(18.0), align: .Center }) { mut v =>
+            v.text_box("rate", "$name  ${amount(now)}/s", .Fill, .Fixed(20.0), strong)
+            v.text_box("total", "${amount(total)} total", .Fixed(110.0), .Fixed(17.0), right)
+        }
+        v.canvas("graph", ui.Size { w: wide, h: GRAPH_H }) { c, _ =>
+            let step = wide / (SAMPLES - 1).to_f32()
+            let gap = SAMPLES - values.len()
+            let pen = ui.canvas.StrokeStyle { width: 1.6, ink: ink, caps: ui.CAP_ROUND }
+            let before = ui.canvas.Pt.new(0.0, GRAPH_H - 1.0)
+            let level: Vec<f32> = []
+            for n in 0u64..SAMPLES { level.push(if n < gap { 0.0 } else { (values[n - gap] / 100).to_f32() / (top / 100).to_f32() }) }
+            for n in 0u64..SAMPLES {
+                // each point leans on its neighbours, so a single burst is a hill and no spike
+                let left = level[if n > 0 { n - 1 } else { n }]
+                let right = level[std.num.min(n + 1, SAMPLES - 1)]
+                let part = (left + 2.0 * level[n] + right) / 4.0
+                // a point inside the top and bottom, so the line is never cut in half
+                let here = ui.canvas.Pt.new(n.to_f32() * step, GRAPH_H - 1.0 - part * (GRAPH_H - 2.0))
+                // flat at both ends of every piece: the pieces join without a corner
+                if n > 0 { c.cubic_bezier(before, ui.canvas.Pt.new(before.x + step / 2.0, before.y), ui.canvas.Pt.new(here.x - step / 2.0, here.y), here, pen) }
+                before = here
+            }
+        }
+    }
+}
+
+pub fn draw_vpn(t: Tunnel, mut v: ui.View<Vpn>) {
+    let no = ui.Mods {}
+    v.key(ui.KeyIn.F { n: 24 }, no, .Begin)
+    v.key(.Escape, no, .Close)
+
+    let l = t.look
+    let open = v.spring("open", if t.begun { 1.0 } else { 0.0 }, ui.motion.POP)
+    let secured = t.state == "secured"
+    let off = t.state == "disconnected"
+    let problem = t.state == "unreachable" || t.state == "error"
+    let free = !t.busy && !t.state.is_empty() && t.state != "missing"
+
+    let panel = v.style(menu_plate(l, open, if t.at > 0.0 { 0.5 } else { 1.0 }))
+    let strong = words_style(mut v, l.text)
+    let state_words = words_style(mut v, if problem { l.error } else { l.text })
+    let quiet = small_style(mut v, l.muted, false)
+    let switch_live = free && (t.kill || secured)
+    let switch_frame = v.style(ui.Style { opacity: if switch_live { 1.0 } else { 0.35 }, pressed_opacity: .Some(if switch_live { 0.6 } else { 0.35 }) })
+
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("ground", ui.Box { w: .Fill, h: .Fill }) { mut v => v.on_click(.Close) }
+        v.col("place", ui.Box { w: .Fill, h: .Hug, align: if t.at > 0.0 { .Start } else { .End }, pad: ui.Insets { left: if t.at > 0.0 { under(t.at, QUICK_W, v.width()) } else { EDGE }, top: HEIGHT + INSET - 16.0 * (1.0 - open), right: EDGE, bottom: 0.0, specified: true } }) { mut v =>
+            v.on_click(.Close)
+            v.col("panel", ui.Box { w: .Fixed(QUICK_W), h: .Hug, gap: MENU_GAP, pad: ui.Insets.xy(QUICK_PAD, QUICK_PAD), style: panel }) { mut v =>
+                v.on_click(.Nothing)
+                v.row("head", ui.Box { h: .Fixed(CONTROL), align: .Center, pad: ui.Insets { left: SPACE, top: 0.0, right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+                    headline(mut v, "VPN", l.text)
+                }
+                rule("above-state", l, .Fixed(PAGE_WIDE), mut v)
+                v.row("state", ui.Box { h: .Hug, gap: INSET, align: .Center, pad: ui.Insets.xy(SPACE, HALF) }) { mut v =>
+                    draw_icon(mut v, "shield", if secured { "gate-full" } else { "gate" }, 24.0, if problem { l.error } else if secured { l.text } else { l.muted })
+                    v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                        v.text_box("name", tunnel_title(t.state), .Fill, .Fixed(20.0), state_words)
+                        let under = if secured { t.details.clone() } else if off && t.kill { "Internet blocked" } else { "" }
+                        if !under.is_empty() { v.text_box("details", under, .Fill, .Fixed(17.0), quiet) }
+                    }
+                    if off || t.state == "missing" { pill("Connect", "go", .Connect, free, true, l, mut v) }
+                    else { pill("Disconnect", "go", .Disconnect, free, false, l, mut v) }
+                }
+                rule("above-guard", l, .Fixed(PAGE_WIDE), mut v)
+                v.col("guard", ui.Box { h: .Hug, gap: INSET, pad: ui.Insets.xy(SPACE, HALF) }) { mut v =>
+                    v.row("kill", ui.Box { h: .Fixed(34.0), gap: INSET, align: .Center }) { mut v =>
+                        v.col("words", ui.Box { w: .Fill, h: .Hug, gap: 2.0 }) { mut v =>
+                            v.text_box("name", "Kill switch", .Fill, .Fixed(20.0), strong)
+                            v.text_box("about", if switch_live || t.busy { "Blocks all outside the tunnel" } else { "Needs a connection" }, .Fill, .Fixed(17.0), quiet)
+                        }
+                        v.row("switch", ui.Box { w: .Fixed(TOGGLE_W), h: .Fixed(TOGGLE_H), style: switch_frame }) { mut v =>
+                            if switch_live { v.on_click(.Block) }
+                            toggle(l, "kill", t.kill, mut v)
+                        }
+                    }
+                    v.row("more", ui.Box { h: .Fixed(30.0), gap: SPACE, align: .Center }) { mut v =>
+                        pill("Leak check", "leaks", .Leaks, free && secured, false, l, mut v)
+                        pill("Profile", "profile", .Profile, !t.busy && !profile_choice(t.state).is_empty(), false, l, mut v)
+                    }
+                }
+                rule("above-traffic", l, .Fixed(PAGE_WIDE), mut v)
+                v.col("traffic", ui.Box { h: .Hug, gap: INSET, pad: ui.Insets.xy(SPACE, HALF) }) { mut v =>
+                    v.text_box("over", if t.net.is_empty() { "Measuring ..." } else if secured { "Through the tunnel · ${t.net}" } else { "Outside the tunnel · ${t.net}" }, .Fill, .Fixed(17.0), quiet)
+                    graph("Down", t.down, t.rx, l.text, l, mut v)
+                    graph("Up", t.up, t.tx, l.muted, l, mut v)
+                }
+                if t.busy || !t.log.is_empty() {
+                    rule("above-said", l, .Fixed(PAGE_WIDE), mut v)
+                    v.col("said", ui.Box { h: .Hug, gap: HALF, pad: ui.Insets.xy(SPACE, HALF) }) { mut v =>
+                        if t.busy && t.log.is_empty() { v.text_box("wait", "Working", .Fill, .Fixed(17.0), quiet) }
+                        for i in 0..t.log.len() { v.text_box("line$i", t.log[i].clone(), .Fill, .Fixed(17.0), quiet) }
+                    }
+                }
+            }
+        }
+    }
+}

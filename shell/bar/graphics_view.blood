@@ -1,0 +1,94 @@
+/// The settings page of the graphics card.
+namespace bar
+
+/// How full something is, as a thin line.
+fn level(l: Look, key: str, part: f32, mut v: ui.View<Do>) {
+    let track = v.style(ui.Style { bg: .Some(l.text.with_alpha(STRONG)), radius: 2.0 })
+    let done = v.style(ui.Style { bg: .Some(l.text), radius: 2.0 })
+    let at = std.num.clamp(v.spring("level-$key", std.num.clamp(part, 0.0, 1.0), ui.motion.SWIFT), 0.0, 1.0)
+    v.row("level", ui.Box { w: .Fixed(LEVEL_W), h: .Fixed(HALF), style: track }) { mut v =>
+        v.row("at", ui.Box { w: .Fixed(LEVEL_W * at), h: .Fixed(HALF), style: done }) { mut _v => }
+    }
+}
+
+const LEVEL_W: f32 = 200.0
+
+fn share_of(n: u64, all: u64) -> f32 { if all == 0 { 0.0 } else { n.to_f32() / all.to_f32() } }
+
+fn meter_row(s: Setup, key: str, name: str, value: str, part: f32, mut v: ui.View<Do>) {
+    let words = words_style(mut v, s.look.text)
+    let quiet = small_style(mut v, s.look.muted, true)
+    v.row(key, ui.Box { h: .Fixed(ROW), align: .Center, gap: INSET, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+        v.text_box("name", name, .Fixed(112.0), .Fixed(18.0), words)
+        v.text_box("value", value, .Fill, .Fixed(16.0), quiet)
+        level(s.look, key, part, mut v)
+    }
+}
+
+fn as_gb(mb: u64) -> str { "${mb / 1024}.${mb % 1024 * 10 / 1024}" }
+
+fn setting_words(s: Setup, title: str, hint: str, mut v: ui.View<Do>) {
+    let words = words_style(mut v, s.look.text)
+    let quiet = small_style(mut v, s.look.muted, false)
+    v.col("words", ui.Box { w: .Fill, h: .Hug, gap: TIGHT }) { mut v =>
+        v.text_box("title", title, .Fill, .Fixed(18.0), words)
+        v.text_box("hint", hint, .Fill, .Fixed(15.0), quiet)
+    }
+}
+
+fn graphics_page(s: Setup, mut v: ui.View<Do>) {
+    let .Some(c) = s.card else {
+        if s.card_read {
+            heading(s, "none", "No graphics card found. The LACT service has to run for this page:", mut v)
+            heading(s, "how", "sudo systemctl enable --now lactd", mut v)
+        }
+        return
+    }
+    let l = s.look
+    v.scroll("graphics", ui.Box { w: .Fill, h: .Fill, gap: HALF }) { mut v =>
+        section(s, "now", if c.driver.is_empty() { c.name.clone() } else { "${c.name} · driver ${c.driver}" }, mut v) { mut v =>
+            meter_row(s, "heat", "Temperature", "${c.heat} °C", share_of(c.heat, 100), mut v)
+            hair(s, "l1", mut v)
+            meter_row(s, "busy", "Load", "${c.busy} % at ${c.clock} MHz", share_of(c.busy, 100), mut v)
+            hair(s, "l2", mut v)
+            meter_row(s, "memory", "Memory", "${as_gb(c.used)} of ${as_gb(c.total)} GB", share_of(c.used, c.total), mut v)
+            hair(s, "l3", mut v)
+            meter_row(s, "watts", "Power", if c.cap == 0 { "${c.watts} W" } else { "${c.watts} of ${c.cap} W" }, share_of(c.watts, c.cap), mut v)
+            if c.has_fan {
+                hair(s, "l4", mut v)
+                meter_row(s, "fan", "Fan", if c.rpm == 0 { "${c.fan} %" } else { "${c.fan} % at ${c.rpm} rpm" }, share_of(c.fan, 100), mut v)
+            }
+        }
+        if !cap_steps(c).is_empty() || c.has_fan {
+            section(s, "limits", "Limits", mut v) { mut v =>
+                if !cap_steps(c).is_empty() {
+                    v.row("power", ui.Box { h: .Fixed(SETTING_ROW), align: .Center, gap: INSET, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+                        setting_words(s, "Power limit", "Less is cooler and quieter. The card's own is ${c.cap_default} W", mut v)
+                        if c.cap != c.cap_default { choice(s, "own", "Reset", false, SEGMENT_W, .CardPower { to: c.cap_default }, mut v) }
+                        let frame = well(s, mut v)
+                        let word = v.style(ui.Style { color: .Some(l.text), font: small_font(), text_align: .Some(.Center) })
+                        v.row("step", ui.Box { w: .Hug, h: .Fixed(CONTROL), align: .Center, pad: ui.Insets.xy(HALF, HALF), style: frame }) { mut v =>
+                            let less = next_cap(c, false)
+                            let more = next_cap(c, true)
+                            step_key(s, "less", "chevron-left", less != c.cap, if less != c.cap { Do.CardPower { to: less } } else { Do.Nothing }, mut v)
+                            v.text_box("value", "${c.cap} W", .Fixed(VALUE_W), .Fixed(16.0), word)
+                            step_key(s, "more", "chevron-right", more != c.cap, if more != c.cap { Do.CardPower { to: more } } else { Do.Nothing }, mut v)
+                        }
+                    }
+                }
+                if c.has_fan {
+                    if !cap_steps(c).is_empty() { hair(s, "line", mut v) }
+                    v.row("fans", ui.Box { h: .Fixed(SETTING_ROW), align: .Center, gap: INSET, pad: ui.Insets.xy(INSET, 0.0) }) { mut v =>
+                        setting_words(s, "Fan", if c.way is .None { "Follows a curve made in LACT" } else { "Cool starts it earlier, Full is as fast as it goes" }, mut v)
+                        group(s, "ways", mut v) { mut v =>
+                            for (w, name) in [(FanWay.Auto, "Auto"), (FanWay.Cool, "Cool"), (FanWay.Full, "Full")] {
+                                segment(s, fan_word(w), name, c.way == .Some(w), SEGMENT_W, .CardFan { to: w }, mut v)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if s.card_failed { heading(s, "failed", "The card did not take that change.", mut v) }
+    }
+}

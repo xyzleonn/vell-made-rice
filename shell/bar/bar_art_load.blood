@@ -1,0 +1,56 @@
+/// The top bar's icons as smooth pictures, made for the pixels of each screen.
+namespace bar
+
+/// The inks an icon is uploaded in: text, muted and error, in this order.
+const ART_INKS: u64 = 3
+
+@derive(std.Json)
+struct ArtScreen { name: str = "", scale: f64 = 1.0 }
+
+/// The scale of the screen of this name, from `j/monitors`.
+pub fn screen_scale(json: str, name: str) -> f64 {
+    let all = std.json.decode<Vec<ArtScreen>>(json) catch { std.json.Bad { .. } => return 1.0 }
+    for i in 0..all.len() { if all[i].name == name { return all[i].scale } }
+    1.0
+}
+
+/// Pixels of one side and points of one side, so that a pixel of the picture is one of the screen.
+pub fn art_size(scale: f64) -> (u64, f32) {
+    // Below 100 % the window is drawn at one pixel per point and Hyprland shrinks it, so the
+    // picture is larger in points to keep its size on screen.
+    if scale < 0.99 { (20, 20.0) } else if scale < 1.5 { (18, 18.0) } else { (36, 18.0) }
+}
+
+fn nibble(b: u8) -> u8 { if b >= 'a' { b - 'a' + 10 } else { b - '0' } }
+
+/// One icon in one ink, RGBA, from how much it covers each pixel.
+pub fn art_pixels(cover: str, red: u8, green: u8, blue: u8) -> Vec<u8> {
+    let out: Vec<u8> = Vec.with_capacity(cover.len() * 2)
+    for i in 0..cover.len() / 2 {
+        out.push(red)
+        out.push(green)
+        out.push(blue)
+        out.push(nibble(cover.byte(i * 2)) * 16 + nibble(cover.byte(i * 2 + 1)))
+    }
+    out
+}
+
+/// Every icon in every ink, for this window.
+fn load_art(mut win: ui.Window, px: u64) -> Vec<ui.ImageId> needs { ui.WindowHost } {
+    let out: Vec<ui.ImageId> = []
+    for at in 0..ART_COUNT {
+        let cover = if px == 18 { art_18(at) } else if px == 20 { art_20(at) } else { art_36(at) }
+        for (r, g, b) in [(245u8, 245u8, 245u8), (168u8, 168u8, 168u8), (248u8, 113u8, 113u8)] {
+            out.push(win.upload_image(art_pixels(cover, r, g, b).view_of(), px, px))
+        }
+    }
+    out
+}
+
+/// Which of the uploaded pictures this is, if there is one.
+fn art_at(name: str, ink: ui.Color, l: Look) -> Option<u64> {
+    let shade: u64 = if ink == l.text { 0 } else if ink == l.muted { 1 } else if ink == l.error { 2 } else { return .None }
+    let names = art_names()
+    for i in 0..names.len() { if names[i] == name { return .Some(i * ART_INKS + shade) } }
+    .None
+}

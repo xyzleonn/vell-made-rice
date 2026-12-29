@@ -1,0 +1,37 @@
+#!/usr/bin/env bash
+# Takes a WireGuard file as the VPN profile. Runs in a terminal (VPN panel > Profile).
+#
+# vpn-profile new      there is no profile yet
+# vpn-profile replace  asks before it replaces the one there is
+set -u
+
+[[ $# == 1 && $1 == @(new|replace) ]] || { sed -n '2,5s/^# \?//p' "$0" >&2; exit 2; }
+
+mapfile -d '' -t files < <(rg --files-with-matches --null --no-ignore --no-messages --max-depth 5 --sortr modified --glob '*.conf' '^\[Interface\]' "$HOME")
+file=
+if [[ ${#files[@]} == 0 ]]; then
+    echo "No WireGuard file (.conf) found in your home folder."
+    read -rp "Path of the file: " file
+    file=${file/#\~/$HOME}
+    [[ -f $file ]] || exit 0
+else
+    echo "WireGuard files, the newest first:"
+    PS3="Number, or the path of another file: "
+    select file in "${files[@]}"; do
+        typed=${REPLY/#\~/$HOME}
+        [[ -n $file || ! -f $typed ]] || file=$typed
+        [[ -z $file ]] || break
+    done
+    [[ -n $file ]] || exit 0
+fi
+
+words=(import)
+if [[ $1 == replace ]]; then
+    read -rp "Replace the VPN profile with ${file##*/}? [y/N] " answer
+    [[ ${answer:-} == [yY]* ]] || exit 0
+    words+=(-replace)
+fi
+"$HOME/.local/bin/threadgate" "${words[@]}" "$file"
+code=$?
+read -rp $'\nEnter closes this window. '
+exit "$code"

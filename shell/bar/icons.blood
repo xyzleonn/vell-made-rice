@@ -1,0 +1,344 @@
+/// The icons of apps: found in the icon themes, decoded by a process of their own, kept for the next time.
+/// A broken picture can end that process, but not the bar.
+namespace bar
+
+/// Width and height of an icon in pixels.
+pub const ICON_SIDE: u64 = 64
+const ICON_BYTES: u64 = 16384
+const ICON_MAX: u64 = 4_000_000
+const ICON_PIXELS: u64 = 5_000_000
+
+/// A window's picture. Drawn stretched back to the window's own shape.
+const THUMB_W: u64 = 480
+const THUMB_H: u64 = 270
+const THUMB_MAX: u64 = 20_000_000
+
+/// `RiceApps` is made by hypr/scripts/app-icons: the same tile for every app.
+const THEMES: str = "RiceApps Papirus-Dark Papirus hicolor"
+/// Best first: 64, then larger ones, then smaller ones.
+const ICON_SIZES: str = "64x64 72x72 96x96 scalable 128x128 192x192 256x256 512x512 1024x1024 48x48 32x32 24x24"
+const ICON_KINDS: str = "apps categories devices"
+
+fn there(path: str) -> bool needs { std.sys.Fs } { std.sys.Fs.exists(path) catch { std.sys.IoError { .. } => false } }
+
+/// What hypr/scripts/app-icons made for an app that names a file as its icon.
+fn made_for(name: str, dirs: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    for d in dirs {
+        let .Some(text) = read_small("$d/icons/RiceApps/paths.json", 1_000_000) else { continue }
+        let all = std.json.decode<Map<str, str>>(text) catch { std.json.Bad { .. } => continue }
+        if all.lookup(name) is .Some(path) && there(path) { return .Some(path) }
+    }
+    .None
+}
+
+/// Changes when app-icons has made others.
+fn icons_mark(dirs: Vec<str>) -> i64 needs { std.sys.Fs } {
+    for d in dirs {
+        let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str("$d/icons/RiceApps/made.json")) catch { std.sys.IoError { .. } => continue }
+        return s.modified.ns
+    }
+    0
+}
+
+/// The file of an icon. `dirs` are the data folders, such as /usr/share.
+pub fn find_icon(name: str, dirs: Vec<str>) -> Option<str> needs { std.sys.Fs } {
+    if name.is_empty() { return .None }
+    if name.starts_with("/") {
+        if made_for(name, dirs) is .Some(path) { return .Some(path) }
+        return if (name.ends_with(".svg") || name.ends_with(".png")) && there(name) { .Some(name.clone()) } else { .None }
+    }
+    if name.contains("/") { return .None }
+    let bare = name.clone()
+    for end in [".png", ".svg", ".xpm"] { if bare.ends_with(end) { bare = bare[0..bare.len() - 4].clone() } }
+    for theme in THEMES.split(" ") {
+        for d in dirs {
+            let root = "$d/icons/$theme"
+            if !there(root) { continue }
+            for size in ICON_SIZES.split(" ") {
+                for kind in ICON_KINDS.split(" ") {
+                    for end in ["svg", "png"] {
+                        let path = "$root/$size/$kind/$bare.$end"
+                        if there(path) { return .Some(path) }
+                    }
+                }
+            }
+        }
+    }
+    for d in dirs {
+        for end in ["svg", "png"] {
+            let path = "$d/pixmaps/$bare.$end"
+            if there(path) { return .Some(path) }
+        }
+    }
+    .None
+}
+
+/// A picture fitted into the middle of an icon. RGBA, one byte each.
+fn fit(pixels: [u8], w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(ICON_BYTES, 0u8)
+    if w == 0 || h == 0 || pixels.len() < w * h * 4 { return out }
+    let long = std.num.max(w, h)
+    let wide = std.num.max(w * ICON_SIDE / long, 1)
+    let high = std.num.max(h * ICON_SIDE / long, 1)
+    let left = (ICON_SIDE - wide) / 2
+    let top = (ICON_SIDE - high) / 2
+    for y in 0..high {
+        let y0 = y * h / high
+        let y1 = std.num.max((y + 1) * h / high, y0 + 1)
+        for x in 0..wide {
+            let x0 = x * w / wide
+            let x1 = std.num.max((x + 1) * w / wide, x0 + 1)
+            // the mean of all pixels that fall on this one, clear ones do not lend their color
+            let sum: [u64; 4] = [0, 0, 0, 0]
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let at = (sy * w + sx) * 4
+                    let a = pixels[at + 3].to_u64()
+                    for c in 0..3u64 { sum[c] += pixels[at + c].to_u64() * a }
+                    sum[3] += a
+                }
+            }
+            if sum[3] == 0 { continue }
+            let to = ((y + top) * ICON_SIDE + x + left) * 4
+            for c in 0..3u64 { out[to + c] = (sum[c] / sum[3]).to_u8() }
+            out[to + 3] = (sum[3] / ((y1 - y0) * (x1 - x0))).to_u8()
+        }
+    }
+    out
+}
+
+fn blank(pixels: Vec<u8>) -> bool {
+    for i in 0..pixels.len() / 4 { if pixels[i * 4 + 3] != 0 { return false } }
+    true
+}
+
+/// The pixels of a picture of at most `most` points, fitted into an icon.
+fn decode_picture(raw: [u8], most: u64) -> Option<Vec<u8>> {
+    let p = image.decode(raw, image.Caps { max_pixels: most }) catch { _ => return .None }
+    let out = fit(p.pixels, p.w.to_u64(), p.h.to_u64())
+    if blank(out) { .None } else { .Some(out) }
+}
+
+/// The pixels of a PNG or SVG file, `ICON_SIDE` wide and high. `.None` if it is broken or empty.
+pub fn decode_icon(raw: [u8]) -> Option<Vec<u8>> {
+    let png = raw.len() > 8 && raw[0] == 0x89 && raw[1] == 'P'
+    let out: Vec<u8> = []
+    if png {
+        let p = image.decode(raw, image.Caps { max_pixels: ICON_PIXELS }) catch { _ => return .None }
+        out = fit(p.pixels, p.w.to_u64(), p.h.to_u64())
+    } else {
+        let p = svg.render(raw, ICON_SIDE, ICON_SIDE) catch { _ => return .None }
+        out = fit(p.pixels, p.width, p.height)
+    }
+    if blank(out) { .None } else { .Some(out) }
+}
+
+/// `rice-shell icon PATH`: the pixels on standard output.
+fn print_icon(path: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let s = std.sys.Fs.stat_follow_os(std.path.OsPath.from_str(path)) catch { std.sys.IoError { .. } => return 1 }
+    if !(s.kind is .File) || s.len > ICON_MAX { return 1 }
+    let raw = std.sys.Fs.read(path) catch { std.sys.IoError { .. } => return 1 }
+    let .Some(out) = decode_icon(raw) else { return 1 }
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+linear struct IconJob { name: str, child: std.sys.IoChild, since: u64, got: std.bytes.Bytes }
+
+/// All icons asked for so far. Nothing here waits.
+pub linear struct Icons {
+    program: Vec<str>            // prints the pixels of the file it is given
+    dirs: Vec<str>
+    waiting: Vec<str>
+    jobs: Vec<IconJob>
+    pixels: Map<str, Vec<u8>>    // none for what cannot be shown
+    ids: Map<str, ui.ImageId>    // in the window that is open
+    direct: bool                 // the name goes to the program as it is
+    wide: u64                    // of the pictures the program prints
+    high: u64
+    made: i64                    // `icons_mark` of what `pixels` holds
+}
+
+const ICON_JOBS: u64 = 4
+const ICON_KEPT: u64 = 200
+const ICON_PATIENCE: u64 = 2_000_000_000
+
+pub fn Icons.new(move program: Vec<str>, move dirs: Vec<str>) -> Icons {
+    Icons { program: program, dirs: dirs, waiting: [], jobs: Vec.new_linear(), pixels: Map.new(), ids: Map.new(), direct: false, wide: ICON_SIDE, high: ICON_SIDE, made: 0 }
+}
+
+/// Pictures of the clipboard history: the names are the numbers of the entries.
+pub fn Icons.of_clips(move program: Vec<str>) -> Icons {
+    let i = Icons.new(program, [])
+    i.direct = true
+    i
+}
+
+/// Pictures of open windows: the names are Hyprland's `stableId`s.
+pub fn Icons.of_windows(move program: Vec<str>) -> Icons {
+    let i = Icons.of_clips(program)
+    i.wide = THUMB_W
+    i.high = THUMB_H
+    i
+}
+
+pub fn Icons.forget_pixels(mut i: Icons) needs { std.sys.Process } {
+    i.forget_window()
+    i.pixels = Map.new()
+}
+
+pub fn Icons.get(i: Icons, name: str) -> ui.ImageId { i.ids.lookup(name) ?? ui.ImageId.none() }
+
+/// Asks for an icon. It is there some rounds later.
+pub fn Icons.want(mut i: Icons, name: str) {
+    if name.is_empty() || i.ids.contains(name) || i.waiting.contains(name) { return }
+    for j in i.jobs.view_linear() { if j.name == name { return } }
+    i.waiting.push(name.clone())
+}
+
+fn Icons.begin(mut i: Icons, name: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    let words = i.program.clone()
+    let found: Option<str> = if i.direct { .Some(name.clone()) } else { find_icon(name, i.dirs) }
+    let .Some(path) = found else { i.pixels.insert(name.clone(), []); return }
+    words.push(path)
+    let child = start(words) catch { std.sys.IoError { .. } => { i.pixels.insert(name.clone(), []); return } }
+    i.jobs.push_linear(IconJob { name: name.clone(), child: child, since: std.sys.Clock.now(), got: std.bytes.Bytes.new() })
+}
+
+/// Starts and takes in what is due. True if there is a new picture.
+pub fn Icons.collect(mut i: Icons, mut win: ui.Window) -> bool needs { std.sys.Process, std.sys.Clock, std.sys.Fs, ui.WindowHost } {
+    let now = std.sys.Clock.now()
+    if !i.direct && i.ids.is_empty() && !i.waiting.is_empty() {
+        // the first ones for a new window
+        let mark = icons_mark(i.dirs)
+        if mark != i.made { i.made = mark; i.pixels = Map.new() }
+    }
+    let left: Vec<IconJob> = Vec.new_linear()
+    while !i.jobs.is_empty_linear() {
+        let .Ok(job) = try i.jobs.pop_linear() else { break }
+        let more = read_now(mut job.child, mut job.got)
+        if more && now - job.since < ICON_PATIENCE { left.push_linear(move job); continue }
+        let IconJob { name, child, since: _, got } = move job
+        child.abort()
+        let pixels = std.bytes.Bytes.into_vec(move got)
+        if more || pixels.len() != i.wide * i.high * 4 { pixels = [] }
+        i.waiting.push(name.clone())     // to be uploaded below
+        i.pixels.insert(name, pixels)
+    }
+    std.Vec.drain_with(std.mem.replace(mut i.jobs, move left)) { move j => let IconJob { child, .. } = move j; child.abort() }
+    let new = false
+    let later: Vec<str> = []
+    for name in std.mem.take(mut i.waiting) {
+        if i.pixels.lookup(name) is .Some(pixels) {
+            if pixels.is_empty() { i.ids.insert(name.clone(), ui.ImageId.none()) } else {
+                i.ids.insert(name.clone(), win.upload_image(pixels, i.wide, i.high))
+                new = true
+            }
+        } else if i.jobs.len_linear() < ICON_JOBS { i.begin(name); if i.pixels.contains(name) { i.ids.insert(name.clone(), ui.ImageId.none()) } }
+        else { later.push(name.clone()) }
+    }
+    for name in later { i.waiting.push(name.clone()) }
+    new
+}
+
+fn Icons.stop(mut i: Icons) needs { std.sys.Process } {
+    std.Vec.drain_with(std.mem.replace(mut i.jobs, Vec.new_linear())) { move j => let IconJob { child, .. } = move j; child.abort() }
+    i.waiting.clear()
+}
+
+/// The window has been closed, and its pictures with it. The pixels stay.
+pub fn Icons.forget_window(mut i: Icons) needs { std.sys.Process } {
+    i.stop()
+    i.ids = Map.new()
+    if i.pixels.len() > ICON_KEPT { i.pixels = Map.new() }
+}
+
+pub fn Icons.close(move i: Icons) needs { std.sys.Process } {
+    i.stop()
+    let Icons { jobs, .. } = move i
+    std.Vec.drain_with(move jobs) { move j => let IconJob { child, .. } = move j; child.abort() }
+}
+
+/// Three bytes a point squeezed or stretched to `THUMB_W` by `THUMB_H`, each point the mean of those that fall on it.
+fn squeeze(pixels: [u8], w: u64, h: u64) -> Vec<u8> {
+    let out: Vec<u8> = Vec.filled(THUMB_W * THUMB_H * 4, 0u8)
+    if w == 0 || h == 0 || pixels.len() < w * h * 3 { return out }
+    for y in 0..THUMB_H {
+        let y0 = y * h / THUMB_H
+        let y1 = std.num.max((y + 1) * h / THUMB_H, y0 + 1)
+        for x in 0..THUMB_W {
+            let x0 = x * w / THUMB_W
+            let x1 = std.num.max((x + 1) * w / THUMB_W, x0 + 1)
+            let sum: [u64; 3] = [0, 0, 0]
+            for sy in y0..y1 {
+                for sx in x0..x1 {
+                    let at = (sy * w + sx) * 3
+                    for c in 0..3u64 { sum[c] += pixels[at + c].to_u64() }
+                }
+            }
+            let to = (y * THUMB_W + x) * 4
+            for c in 0..3u64 { out[to + c] = (sum[c] / ((y1 - y0) * (x1 - x0))).to_u8() }
+            out[to + 3] = 255u8
+        }
+    }
+    out
+}
+
+/// `rice-shell thumb ID`: a window's picture (hex stableId) or a monitor's picture (`out:NAME`) as
+/// pixels on standard output, also from a workspace that is not on a screen.
+fn print_thumb(id: str) -> u8 needs { std.sys.Process, std.sys.Stdio } {
+    let cmd = std.sys.command("grim")
+    if id.starts_with("out:") {
+        let name = id[4..id.len()]
+        if name.is_empty() || name.len() > 32 { return 1 }
+        for n in 0..name.len() {
+            let b = name.byte(n)
+            if !((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') || (b >= '0' && b <= '9') || b == '-' || b == '_' || b == '.') { return 1 }
+        }
+        for word in ["-o", name.clone(), "-s", "0.15", "-t", "ppm", "-"] { cmd.args.push(word.clone()) }
+    } else {
+        if id.is_empty() || id.len() > 16 { return 1 }
+        for n in 0..id.len() { if !std.text.is_ascii_hexdigit(id.byte(n)) { return 1 } }
+        for word in ["-T", id.clone(), "-s", "0.2", "-t", "ppm", "-"] { cmd.args.push(word.clone()) }
+    }
+    let child = std.sys.spawn_io(cmd, std.sys.SpawnOptions { stdin: .Pipe, stdout: .Capture, stderr: .Null, own_group: false, reset_sigpipe: true }) catch { std.sys.IoError { .. } => return 1 }
+    child.close_stdin()
+    let got = std.bytes.Bytes.new()
+    let whole = loop {
+        let n = child.read_stdout_within(mut got, 2_000_000_000) catch { std.sys.IoError { .. } => break false }
+        if n == 0 { break true }
+        if got.len() > THUMB_MAX { break false }
+    }
+    child.abort()
+    if !whole { return 1 }
+    let .Some((w, h, start)) = read_ppm(got.view_of()) else { return 1 }
+    let out = squeeze(got.view_of()[start..got.len()], w, h)
+    std.sys.Stdio.write_out(out) catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+/// Width, height and where the points begin, of a `P6` picture with one byte a color.
+pub fn read_ppm(raw: [u8]) -> Option<(u64, u64, u64)> {
+    if raw.len() < 8 || raw[0] != 'P' || raw[1] != '6' { return .None }
+    let numbers: [u64; 3] = [0, 0, 0]
+    let at: u64 = 2
+    for n in 0..3u64 {
+        while at < raw.len() && (raw[at] == ' ' || raw[at] == 10u8) { at += 1 }
+        while at < raw.len() && raw[at] >= '0' && raw[at] <= '9' && numbers[n] < 100000 {
+            numbers[n] = numbers[n] * 10 + (raw[at].to_u64() - 48)
+            at += 1
+        }
+    }
+    let w = numbers[0]
+    let h = numbers[1]
+    let start = at + 1
+    if w == 0 || h == 0 || numbers[2] != 255 || start + w * h * 3 > raw.len() { return .None }
+    .Some((w, h, start))
+}
+
+/// Fetches a picture again that is there already. The old one stays until the new one is.
+pub fn Icons.renew(mut i: Icons, name: str) needs { std.sys.Process, std.sys.Clock, std.sys.Fs } {
+    if name.is_empty() || !i.pixels.contains(name) { return }
+    for j in i.jobs.view_linear() { if j.name == name { return } }
+    i.begin(name)
+}

@@ -1,0 +1,9 @@
+namespace bar
+
+test "no plate has a shadow, each has its hairline" {
+    let l = Look.night()
+    for plate in [menu_plate(l, 1.0, 0.5), dialog_plate(l, 1.0, 0.5)] {
+        assert plate.shadow_alpha == 0.0 && plate.shadow_blur == 0.0
+        assert plate.border_w == LINE && !(plate.border is .None)
+    }
+}

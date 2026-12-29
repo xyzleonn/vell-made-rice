@@ -1,0 +1,116 @@
+/// How the calendar looks.
+namespace bar
+
+const DAY_W: f32 = 40.0
+const DAY_H: f32 = 36.0
+const SLIDE: f32 = 16.0      // how far a month comes in from
+
+fn month_name(month: u64) -> str {
+    let names: Vec<str> = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"]
+    names[month - 1].clone()
+}
+
+fn weekday_name(at: u64) -> str {
+    let names: Vec<str> = ["Monday", "Tuesday", "Wednesday", "Thursday", "Friday", "Saturday", "Sunday"]
+    names[at].clone()
+}
+
+/// A key of the calendar's head.
+fn turn_key(c: Calendar, key: str, glyph: str, msg: Day, mut v: ui.View<Day>) {
+    let frame = v.style(soft(c.look, false))
+    let ink = c.look.text
+    v.row(key, ui.Box { w: .Fixed(32.0), h: .Fixed(32.0), align: .Center, justify: .Center, style: frame }) { mut v =>
+        v.on_click(msg)
+        draw_icon(mut v, "glyph", glyph, ICON, ink)
+    }
+}
+
+/// Today is a white disc; the picked day gets a gray disc that pops up.
+fn day_view(c: Calendar, at: u64, mut v: ui.View<Day>) {
+    let d = cell(c.year, c.month, at)
+    let l = c.look
+    let today = d == c.today
+    let on = v.spring("pick$at", if d == c.picked { 1.0 } else { 0.0 }, ui.motion.POP)
+    let faint = if d.month == c.month { 1.0 } else { 0.35 }
+    // the disc pops behind the number; the number itself is never scaled, that would blur it
+    let disc = v.style(ui.Style {
+        radius: DAY_H / 2.0, scale: 0.8 + 0.2 * on
+        bg: if today { .Some(l.text) } else if on > 0.01 { .Some(l.text.with_alpha(STRONG * std.num.clamp(on, 0.0, 1.0))) } else { .None }
+    })
+    let disc = if today { v.style(ui.Style { radius: DAY_H / 2.0, bg: .Some(l.text) }) } else { disc }
+    let frame = v.style(ui.Style { opacity: faint * (if today { 1.0 } else { 0.85 }), hover_opacity: .Some(1.0), pressed_opacity: .Some(0.5) })
+    let words = v.style(ui.Style { color: .Some(if today { l.surface } else { l.text }), font: text_font() })
+    v.row("slot$at", ui.Box { w: .Fixed(DAY_W), h: .Fixed(DAY_H), align: .Center, justify: .Center }) { mut v =>
+        v.stack("day", ui.Box { w: .Fixed(DAY_H), h: .Fixed(DAY_H), style: frame }) { mut v =>
+            v.on_click(.Pick { date: d })
+            v.row("disc", ui.Box { w: .Fixed(DAY_H), h: .Fixed(DAY_H), style: disc }) { mut _v => }
+            v.row("n", ui.Box { w: .Fixed(DAY_H), h: .Fixed(DAY_H), align: .Center, justify: .Center }) { mut v => v.text("n", "${d.day}", words) }
+        }
+    }
+}
+
+pub fn draw_calendar(c: Calendar, mut v: ui.View<Day>) {
+    let no = ui.Mods {}
+    v.key(ui.KeyIn.F { n: 24 }, no, .Begin)
+    v.key(.Escape, no, .Close)
+    v.key(.Left, no, .Move { days: -1 })
+    v.key(.Right, no, .Move { days: 1 })
+    v.key(.Up, no, .Move { days: -7 })
+    v.key(.Down, no, .Move { days: 7 })
+    v.key(.Enter, no, .Now)
+
+    let l = c.look
+    let open = v.spring("open", if c.begun { 1.0 } else { 0.0 }, ui.motion.POP)
+    let panel = v.style(menu_plate(l, open, 0.5))
+    // the weeks come in from the side the month lies on
+    let number = (c.year * 12 + c.month).to_f32()
+    let off = std.num.clamp(number - v.spring("month", number, ui.motion.MORPH), -1.0, 1.0)
+    let moving = v.style(ui.Style { opacity: 1.0 - 0.85 * (if off < 0.0 { 0.0 - off } else { off }) })
+    let strong = words_style(mut v, l.text)
+    let quiet = small_style(mut v, l.muted, false)
+
+    v.stack("all", ui.Box { w: .Fill, h: .Fill }) { mut v =>
+        v.col("ground", ui.Box { w: .Fill, h: .Fill }) { mut v => v.on_click(.Close) }
+        v.col("place", ui.Box { w: .Fill, h: .Hug, align: .Center, pad: ui.Insets { left: 0.0, top: HEIGHT + INSET - 16.0 * (1.0 - open), right: 0.0, bottom: 0.0, specified: true } }) { mut v =>
+            v.on_click(.Close)
+            v.col("panel", ui.Box { w: .Fixed(7.0 * DAY_W + 2.0 * SLIDE), h: .Hug, gap: SPACE, pad: ui.Insets.xy(0.0, INSET), style: panel }) { mut v =>
+                v.on_click(.Nothing)
+                v.row("head", ui.Box { h: .Fixed(CONTROL), align: .Center, gap: HALF, pad: ui.Insets.xy(SLIDE, 0.0) }) { mut v =>
+                    v.row("name", ui.Box { w: .Fill, h: .Fixed(CONTROL), align: .Center, pad: ui.Insets.xy(SPACE, 0.0) }) { mut v =>
+                        v.on_click(.Now)
+                        v.text("month", "${month_name(c.month)} ${c.year}", strong)
+                    }
+                    turn_key(c, "back", "chevron-left", .Turn { forward: false }, mut v)
+                    turn_key(c, "next", "chevron-right", .Turn { forward: true }, mut v)
+                }
+                v.row("names", ui.Box { h: .Fixed(18.0), pad: ui.Insets.xy(SLIDE, 0.0) }) { mut v =>
+                    for i in 0u64..7u64 {
+                        v.row("w$i", ui.Box { w: .Fixed(DAY_W), h: .Fixed(18.0), align: .Center, justify: .Center }) { mut v =>
+                            v.text("n", weekday_name(i)[0..2].clone(), quiet)
+                        }
+                    }
+                }
+                v.col("weeks", ui.Box { h: .Hug, pad: ui.Insets { left: SLIDE + SLIDE * off, top: 0.0, right: SLIDE - SLIDE * off, bottom: 0.0, specified: true }, style: moving }) { mut v =>
+                    for week in 0u64..6u64 {
+                        v.row("week$week", ui.Box { h: .Fixed(DAY_H) }) { mut v =>
+                            for i in 0u64..7u64 { day_view(c, week * 7 + i, mut v) }
+                        }
+                    }
+                }
+                let p = c.picked
+                v.row("foot", ui.Box { h: .Fixed(20.0), align: .Center, pad: ui.Insets.xy(SLIDE + SPACE, 0.0) }) { mut v =>
+                    v.row("date", ui.Box { w: .Fill, h: .Fixed(20.0), align: .Center }) { mut v =>
+                        v.text("d", "${weekday_name(weekday(p.year, p.month, p.day))}, ${p.day} ${month_name(p.month)}", quiet)
+                    }
+                    v.text("week", "Week ${week_of(p)}", quiet)
+                }
+            }
+        }
+    }
+    v.on_input() { move e =>
+        match e.kind {
+            .Wheel { dy, .. } => if dy == 0.0 { ui.Reply.Take } else { ui.Reply.Send(Day.Wheel { by: dy }) }
+            _ => .Pass
+        }
+    }
+}

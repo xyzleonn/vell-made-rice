@@ -1,0 +1,123 @@
+namespace bar
+
+fn sample(title: str) -> Model {
+    let spaces: Vec<Space> = [
+        Space { id: 6, n: 1, active: false, windows: 1 }, Space { id: 7, n: 2, active: true, windows: 2 }
+        Space { id: 8, n: 3, active: false, windows: 0 }, Space { id: 9, n: 4, active: false, windows: 0 }
+        Space { id: 10, n: 5, active: false, windows: 0 }
+    ]
+    Model {
+        monitor: Monitor { id: 1, name: "DP-1", focused: true, title: title.clone(), spaces: spaces }
+        look: Look.night()
+        status: Status {
+            sound: .Some(Sound { percent: 45, muted: false }), net: .Some(Net.Wifi { name: "Home" })
+            bluetooth: .Some(Bluetooth { on: true, devices: 1 }), battery: .Some(Battery { percent: 80, charging: false })
+        }
+        clock: Clock { date: "Mon 28 Dec", time: "14:05" }
+    }
+}
+
+struct Seen { model: Model, got: Vec<Msg> }
+
+fn draw_seen(s: Seen, mut v: ui.View<Msg>) { draw_bar(s.model, mut v) }
+fn on_seen(mut s: Seen, move msg: Msg, move cmds: ui.Cmds<Msg>) -> ui.Cmds<Msg> { s.got.push(msg); cmds }
+
+fn shown(m: Model, width: f32) -> (ui.Scene<Msg>, Seen) {
+    let s = Seen { model: m.clone(), got: [] }
+    let w = ui.Scene.open<Msg>(256, width, HEIGHT)
+    let sh = ui.FakeShell {}
+    // twice: text is measured in the first round
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_seen)
+    w.invalidate()
+    let _ = w.step_with(s, mut sh, ui.OutlineText {}, draw_seen)
+    (move w, move s)
+}
+
+fn part(side: str, name: str) -> ui.Id { ui.key("bar").child("plate").child(side).child("box").child(name) }
+fn clock_id() -> ui.Id { ui.key("bar").child("plate").child("clock") }
+
+test "all parts are inside the bar and in order" {
+    let (w, _) = shown(sample("Editor"), 1280.0)
+    let last: f32 = 0.0
+    let ids: Vec<ui.Id> = [
+        part("left", "logo"), part("left", "ws6"), part("left", "ws7"), part("left", "ws10"), part("left", "title"), clock_id()
+        part("right", "sound"), part("right", "net"), part("right", "bluetooth"), part("right", "battery")
+    ]
+    for id in ids {
+        let .Some(r) = w.rect_of(id) else { assert false; return }
+        assert r.x >= last
+        assert r.w > 0.0 && r.h > 0.0
+        assert r.y >= 0.0 && r.y + r.h <= HEIGHT
+        last = r.x + r.w
+    }
+    assert last <= 1280.0 - 8.0
+}
+
+test "the clock is in the middle, with a long title too" {
+    let long = ""
+    for _ in 0..500u64 { long.push("w") }
+    let widths: Vec<f32> = [1296.0, 2560.0]
+    for width in widths {
+        let (w, _) = shown(sample(long), width)
+        let .Some(r) = w.rect_of(clock_id()) else { assert false; return }
+        let off = r.x + r.w / 2.0 - width / 2.0
+        assert off < 1.0 && off > -1.0
+    }
+}
+
+test "a cable has no icon" {
+    let m = sample("Editor")
+    m.status.net = .Some(.Wired)
+    let (w, _) = shown(m, 1280.0)
+    assert w.rect_of(part("right", "net")) is .None
+    assert w.rect_of(part("right", "sound")).is_some()
+}
+
+test "parts this computer does not have are not there" {
+    let m = sample("")
+    m.status.battery = .None
+    m.status.bluetooth = .None
+    let (w, _) = shown(m, 1280.0)
+    assert w.rect_of(part("right", "battery")) is .None
+    assert w.rect_of(part("right", "bluetooth")) is .None
+    assert w.rect_of(part("left", "title")) is .None
+}
+
+test "clicks and scrolling" {
+    let (w, s) = shown(sample("Editor"), 1280.0)
+    w.input_with(mut s, .Activate { id: part("left", "logo") }, draw_seen, on_seen)
+    w.input_with(mut s, .Activate { id: part("left", "ws8") }, draw_seen, on_seen)
+    w.input_with(mut s, .Activate { id: part("right", "sound") }, draw_seen, on_seen)
+    let .Some(r) = w.rect_of(part("right", "sound")) else { assert false; return }
+    let x = r.x + r.w / 2.0
+    let y = r.y + r.h / 2.0
+    w.input_with(mut s, .Wheel { x: x, y: y, dy: -15.0, dx: 0.0, phase: .None, momentum_phase: .None, precise: false }, draw_seen, on_seen)
+    w.input_with(mut s, .Wheel { x: x, y: y, dy: 2.0, dx: 0.0, phase: .None, momentum_phase: .None, precise: true }, draw_seen, on_seen)
+    assert s.got == [Msg.Menu, Msg.Go { id: 8 }, Msg.Volume, Msg.VolumeStep { up: true, fine: false }, Msg.VolumeStep { up: false, fine: true }]
+}
+
+test "the clock" {
+    let day = std.time.date(2026, 12, 28)?
+    let t = std.time.DateTime { date: day, time: std.time.TimeOfDay { hour: 14, minute: 5, second: 0, nano: 0 } }
+    assert clock_text(t) == Clock { date: "Mon 28 Dec", time: "14:05" }
+    let early = std.time.DateTime { date: day, time: std.time.TimeOfDay { hour: 9, minute: 3, second: 0, nano: 0 } }
+    assert clock_text(early) == Clock { date: "Mon 28 Dec", time: "09:03" }
+    let spring = std.time.DateTime { date: std.time.date(2026, 3, 5)?, time: t.time }
+    assert clock_text(spring).date == "Thu 5 Mar"
+}
+
+// Blood's UI library measures a font with `tabular_digits` or `letter_spacing` in its default
+// face, so text is laid out too narrow and gets cut off with "…".
+test "text is measured in the face it is drawn in" {
+    let f = text_font()
+    assert !f.tabular_digits && f.letter_spacing == 0.0
+}
+
+test "the usage icon stays when every limit has run out" {
+    let m = sample("")
+    let (without, _) = shown(m, 1280.0)
+    assert without.rect_of(part("right", "usage")) is .None
+    m.status.plans = true
+    let (w, _) = shown(m, 1280.0)
+    assert w.rect_of(part("right", "usage")) is .Some(_)
+}

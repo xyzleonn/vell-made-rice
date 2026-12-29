@@ -1,0 +1,121 @@
+/// The waiting notifications, one card each. mako is the server, see scripts/restart-shell.
+namespace bar
+
+@derive(Eq)
+pub struct Note { id: u64, app: str, title: str, body: str }
+
+@derive(std.Json)
+struct RawNote { id: u64, app_name: Option<str> = Option.None, summary: Option<str> = Option.None, body: Option<str> = Option.None }
+
+@derive(Copy, Eq)
+pub enum Press {
+    Begin
+    Close
+    Nothing
+    Open { id: u64 }
+    Drop { id: u64 }
+    Clear
+}
+
+pub struct Inbox {
+    notes: Option<Vec<Note>>        // none until the first answer
+    look: Look
+    closing: bool = false
+    begun: bool = false
+    at: f32 = 0.0                  // the bar icon it hangs under; 0 at the right edge
+    want: Option<Press> = Option.None
+    dealt: bool = false            // the cards have been drawn once and may come in
+    leaving: bool = false          // fading out
+    gone: Vec<u64> = []            // taken off the list, still to be written down
+}
+
+/// What `makoctl list -j` or `history -j` says.
+fn raw_notes(json: str) -> Vec<RawNote> {
+    std.json.decode<Vec<RawNote>>(json) catch { std.json.Bad { .. } => [] }
+}
+
+/// What is still waiting: the ones on the screen and the ones that left it, without those put away.
+/// The newest first. mako counts up, so the newest has the highest id.
+pub fn read_inbox(shown: str, past: str, gone: str) -> Vec<Note> {
+    let put_away: Vec<u64> = []
+    for word in gone.split_whitespace() { put_away.push(whole_big(word)) }
+    let all = raw_notes(shown)
+    let older = raw_notes(past)
+    for i in 0..older.len() { all.push(older[i].clone()) }
+    let out: Vec<Note> = []
+    for i in 0..all.len() {
+        let n = all[i].clone()
+        if put_away.contains(n.id) { continue }
+        let app = n.app_name ?? ""
+        let note = Note { id: n.id, app: if app.is_empty() { "Message" } else { app }, title: flat(n.summary ?? ""), body: flat(n.body ?? "") }
+        let at: u64 = 0
+        while at < out.len() && out[at].id > note.id { at += 1 }
+        out.insert(at, note) catch { std.NotFound { .. } => () }
+    }
+    out
+}
+
+fn flat(text: str) -> str { std.text.join(text.split_whitespace(), " ") }
+
+/// What is asked of mako for a press; empty for what is no command.
+pub fn inbox_command(msg: Press) -> Vec<str> {
+    match msg {
+        .Open { id } => ["makoctl", "invoke", "-n", "$id"]
+        .Drop { id } => ["makoctl", "dismiss", "-h", "-n", "$id"]
+        .Clear => ["makoctl", "dismiss", "-h", "-a"]
+        _ => []
+    }
+}
+
+/// mako forgets nothing it has shown, so what was put away is written down here until it starts again.
+const NOTES_GONE: str = "rice-notes-gone"
+
+/// The notifications asked in one go: on the screen, past and put away, divided by a `~`.
+const ASK_NOTES: str = "makoctl list -j 2>/dev/null; echo '~'; makoctl history -j 2>/dev/null; echo '~'; cat \"$${XDG_RUNTIME_DIR:-/tmp}/rice-notes-gone\" 2>/dev/null"
+
+/// Takes in what `ASK_NOTES` said.
+pub fn notes_of(text: str) -> Vec<Note> {
+    let parts: Vec<str> = [""]
+    for line in text.lines() {
+        if line == "~" { parts.push(""); continue }
+        let last = parts.len() - 1
+        parts[last].push(line)
+        parts[last].push("\n")
+    }
+    if parts.len() < 3 { return [] }
+    read_inbox(parts[0], parts[1], parts[2])
+}
+
+/// The notifications a press takes off the list.
+pub fn taken(all: Vec<Note>, msg: Press) -> Vec<u64> {
+    let out: Vec<u64> = []
+    match msg {
+        .Open { id } => out.push(id)
+        .Drop { id } => out.push(id)
+        .Clear => { for i in 0..all.len() { out.push(all[i].id) } }
+        _ => ()
+    }
+    out
+}
+
+impl ui.App<Press> for Inbox {
+    fn draw(s: Inbox, mut v: ui.View<Press>) { draw_inbox(s, mut v) }
+    fn on(mut s: Inbox, msg: Press, mut cmds: ui.Cmds<Press>) {
+        match msg {
+            .Begin => s.begun = true
+            .Close => s.closing = true
+            .Nothing => ()
+            _ => {
+                // the card goes at once, the others close up
+                if s.notes is .Some(all) {
+                    let ids = taken(all, msg)
+                    let left: Vec<Note> = []
+                    for i in 0..all.len() { if !ids.contains(all[i].id) { left.push(all[i].clone()) } }
+                    for id in ids { s.gone.push(id) }
+                    s.notes = .Some(left)
+                }
+                s.want = .Some(msg)
+            }
+        }
+    }
+}

@@ -1,0 +1,194 @@
+namespace bar
+
+test "the line of a process, whatever its name is" {
+    let .Some(p) = parse_stat("77 (Web (x) y) S 5 1 1 0 -1 0 1 2 3 4 30 12 7 8 20 0 1 0 5201 100000 25 18446744073709551615") else { assert false; return }
+    assert p.pid == 77 && p.parent == 5 && p.name == "Web (x) y"
+    assert p.ticks == 42 && p.start == 5201 && p.memory == 25 * 4096
+    assert parse_stat("").is_none() && parse_stat("7 (a) S 1").is_none()
+    assert parse_stat("77 (gone) Z 5 1 1 0 -1 0 1 2 3 4 30 12 7 8 20 0 1 0 5201 0 0 0").is_none()
+}
+
+test "memory that is shared counts once" {
+    assert parse_pss("5000-6000 ---p 0 00:00 0 [rollup]\nRss:  900 kB\nPss:   250 kB\nPss_Dirty: 3 kB\n") == .Some(256_000)
+    assert parse_pss("").is_none()
+}
+
+test "a name that says something" {
+    assert proc_name("chrome_crashpad", ["/usr/lib/x/chrome_crashpad_handler", "--monitor"]) == "chrome_crashpad_handler"
+    assert proc_name("python3", ["python3", "-B", "/home/me/bin/tool.py", "a"]) == "tool"
+    assert proc_name("electron", ["/usr/lib/electron33/electron", "/usr/lib/vesktop/app.asar"]) == "vesktop"
+    assert proc_name("MainThread", ["node", "/x/lib/server/index.js"]) == "server"
+    assert proc_name("bash", ["bash", "-c", "sleep 5; /bin/x y"]) == "bash"
+    assert proc_name("foot", []) == "foot"
+}
+
+const PMON: str = "# gpu         pid   type     sm    mem    enc    dec    jpg    ofa     fb   ccpm    command \n# Idx           #    C/G      %      %      %      %      %      %     MB     MB    name \n    0       1363     G     31     30      -      -      -      -    205      0    Hyprland\n    0       1447     G      -      -      -      -      -      -      3      0    Xwayland\n    1       1363     G      2      1      -      -      -      -     10      0    Hyprland\n"
+
+test "what uses the graphics card" {
+    let g = parse_pmon(PMON)
+    assert g.len() == 3 && g[0] == (1363, 31, 205) && g[1] == (1447, 0, 3)
+    assert parse_pmon("No devices were found\n").is_empty()
+}
+
+fn proc_line(pid: u64, parent: u64, ticks: u64, mb: u64, name: str) -> str { "p\t$pid\t$parent\t${pid * 10}\t1000\t$ticks\t${mb * 1000000}\t0\t$name\t$name\n" }
+
+/// A desktop: Hyprland (20) with a terminal and Firefox in it, a tray program that left it, the shell with a helper.
+fn desk(total: u64, fox: u64) -> str {
+    let out = "me\t1000\ncpu\t${total / 2}\t$total\nram\t5400000000\t32000000000\ngpu\t13\n"
+    out.push("p\t1\t0\t1\t0\t9\t9000000\t0\tsystemd\tsystemd\n")
+    out.push("p\t10\t1\t100\t1000\t1\t9000000\t1\tsystemd\tsystemd\n")
+    out.push("p\t11\t10\t110\t1000\t1\t9000000\t1\tportal\tportal\n")
+    out.push(proc_line(19, 1, 0, 1, "fish"))
+    out.push(proc_line(20, 19, 10, 100, "Hyprland"))
+    out.push(proc_line(30, 20, 5, 30, "foot"))
+    out.push(proc_line(31, 30, 1, 10, "zsh"))
+    out.push(proc_line(40, 31, fox, 400, "firefox"))
+    out.push(proc_line(41, 40, 0, 240, "Web Content"))
+    out.push(proc_line(50, 10, 0, 90, "tray"))
+    out.push(proc_line(60, 10, 0, 80, "rice-shell"))
+    out.push(proc_line(61, 60, 0, 5, "pactl"))
+    out.push("p\t70\t31\t700\t0\t0\t5000000\t0\tpacman\tpacman\n")
+    out.push("g\t40\t9\t70\ng\t41\t4\t10\n")
+    out.push("w\t30\t0xa1\tfoot\nw\t40\t0xb1\tfirefox\nw\t40\t0xb2\tfirefox\nend\n")
+    out
+}
+
+fn desk_apps() -> Vec<App> { [App { id: "firefox", name: "Firefox (Browser)", generic: "", words: "", icon: "fox", exec: [], dir: "", terminal: false, class: "firefox" }] }
+
+fn named(all: Vec<Crowd>, name: str) -> Option<Crowd> {
+    for c in all { if c.key == name { return .Some(c.clone()) } }
+    .None
+}
+
+test "a reading that broke off counts for nothing" {
+    assert read_sample("me\t1000\ncpu\t1\t2\n").is_none()
+    assert read_sample("").is_none()
+    let .Some(s) = read_sample(desk(1000, 0)) else { assert false; return }
+    assert s.procs.len() == 13 && s.frames.len() == 3 && s.gpu == .Some(13)
+}
+
+test "processes become apps" {
+    let .Some(s) = read_sample(desk(1000, 0)) else { assert false; return }
+    let all = crowds_of(s, desk_apps())
+    let .Some(fox) = named(all, "app:firefox") else { assert false; return }
+    assert fox.members.len() == 2 && fox.memory == 640000000 && fox.gpu == 13 && fox.video == 80 * 1048576 && fox.icon == "fox"
+    assert fox.windows == ["0xb1", "0xb2"] && !fox.kept
+    // started from the terminal, but not a part of it
+    let .Some(foot) = named(all, "app:foot") else { assert false; return }
+    assert foot.members.len() == 2
+    let .Some(tray) = named(all, "app:tray") else { assert false; return }
+    assert tray.windows.is_empty() && !tray.kept
+    let .Some(system) = named(all, "system") else { assert false; return }
+    assert system.kept
+    for pid in [1u64, 10, 11, 19, 20, 60, 61, 70] {
+        let there = for m in system.members { if m.pid == pid { break true } } else { false }
+        assert there
+    }
+    assert all.len() == 4
+}
+
+test "what may be ended, and how" {
+    let .Some(s) = read_sample(desk(1000, 0)) else { assert false; return }
+    let all = crowds_of(s, desk_apps())
+    assert aim(all, "app:firefox", false) == .Some(Aim { windows: ["0xb1", "0xb2"], pids: [] })
+    assert aim(all, "app:firefox", true) == .Some(Aim { windows: [], pids: [40, 41] })
+    assert aim(all, "app:tray", false) == .Some(Aim { windows: [], pids: [50] })
+    assert aim(all, "41:410", false) == .Some(Aim { windows: [], pids: [41] })
+    assert aim(all, "41:999", true).is_none()    // the number belongs to another one now
+    assert aim(all, "system", true).is_none() && aim(all, "20:200", true).is_none() && aim(all, "61:610", true).is_none()
+    assert aim(all, "app:nothing", true).is_none() && aim(all, "", true).is_none()
+}
+
+fn tasks() -> Tasks {
+    let t = Tasks.new(Look.night(), desk_apps())
+    t.now = 10 * SECOND_NS
+    t.take(desk(1000, 0))
+    t.take(desk(2000, 100))
+    t
+}
+
+test "CPU use lies between two readings" {
+    let t = Tasks.new(Look.night(), desk_apps())
+    t.take(desk(1000, 0))
+    assert !t.measured && t.list[0].memory == 640000000     // nothing to go by yet but memory
+    t.take(desk(2000, 100))
+    assert t.measured && t.list[0].key == "app:firefox" && t.list[0].cpu == 100 && t.cpu == 50
+    t.take("broken")
+    assert t.list[0].cpu == 100
+}
+
+test "sort, filter and open" {
+    let t = tasks()
+    t.press(.Sort { by: .Name })
+    assert t.list[0].name == "Firefox" && t.list[3].name == "tray"
+    t.press(.Sort { by: .Memory })
+    assert t.list[0].key == "app:firefox"
+    t.press(.Open { key: "app:firefox" })
+    assert t.list.len() == 6 && t.list[1].inner && t.list[1].key == "40:400" && t.list[2].key == "41:410"
+    t.press(.Open { key: "app:firefox" })
+    assert t.list.len() == 4
+    t.press(.Typed { text: "FIRE" })
+    assert t.list.len() == 1
+    t.press(.Typed { text: "web cont" })     // one of its processes
+    assert t.list.len() == 1 && t.list[0].key == "app:firefox"
+}
+
+test "what is chosen stays chosen when the order changes" {
+    let t = tasks()
+    t.press(.Pick { key: "app:foot" })
+    let before = t.at()
+    t.take(desk(3000, 100))
+    assert t.chosen == "app:foot" && t.at() != .None && before != .None
+    t.press(.Force)
+    t.press(.Pick { key: "app:tray" })
+    assert !t.armed
+}
+
+test "force quit wants two clicks, and a double click is one" {
+    let t = tasks()
+    t.press(.Force)
+    assert t.todo.is_empty()                 // nothing chosen
+    t.press(.Pick { key: "app:firefox" })
+    t.press(.Force)
+    assert t.armed && t.todo.is_empty()
+    t.now += 100_000_000
+    t.press(.Force)
+    assert t.armed && t.todo.is_empty()
+    t.now += 600_000_000
+    t.press(.Force)
+    assert !t.armed && t.todo == [Ending { key: "app:firefox", name: "Firefox", force: true }]
+    t.press(.Force)
+    assert t.armed
+    t.now += 5 * SECOND_NS
+    assert t.tick(t.now) && !t.armed
+}
+
+test "quit asks at once, the system is left alone" {
+    let t = tasks()
+    t.press(.Pick { key: "app:firefox" })
+    t.press(.Quit)
+    assert t.todo == [Ending { key: "app:firefox", name: "Firefox", force: false }]
+    let _ = std.mem.take(mut t.todo)
+    t.press(.Pick { key: "system" })
+    t.press(.Quit)
+    t.press(.Force)
+    assert t.todo.is_empty() && !t.armed
+}
+
+test "an app that is gone is not chosen any more" {
+    let t = tasks()
+    t.press(.Pick { key: "app:firefox" })
+    t.press(.Force)
+    t.take("me\t1000\ncpu\t1\t9000\nram\t1\t2\nend\n")
+    assert t.chosen == "" && !t.armed && t.list.is_empty()
+}
+
+test "amounts" {
+    assert percent_text(4) == "0.4 %" && percent_text(130) == "13 %" && percent_text(0) == "0 %"
+    assert memory_text(1_930_000_000) == "1.9 GB" && memory_text(640_000_000) == "640 MB" && memory_text(0) == "–"
+}
+
+test "only a window's address goes into an order to Hyprland" {
+    assert close_command("0xa1b2") == "dispatch hl.dsp.window.close({ window = \"address:0xa1b2\" })"
+    assert close_command("0xa1\" })") == "" && close_command("") == ""
+}

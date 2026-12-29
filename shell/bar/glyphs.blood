@@ -1,0 +1,69 @@
+/// Draws the icons of glyph_shapes.blood, which shell/icons/make.py writes, on a grid of 24 by 24.
+///
+/// An icon is a list of shapes: `P x y x y ...` a line through points, `C` cubic curves that follow
+/// each other, `F x y x y ...` a filled face, fanned out from its first point, `W width x y ...` a
+/// filled face with round corners.
+namespace bar
+
+const PEN: f32 = 1.75   // the line, on the grid; as in Vell
+
+struct Pen { k: f32, ink: ui.Color }
+
+fn Pen.at(p: Pen, x: f32, y: f32) -> ui.canvas.Pt { ui.canvas.Pt.new(x * p.k, y * p.k) }
+
+fn Pen.style(p: Pen, width: f32) -> ui.canvas.StrokeStyle { ui.canvas.StrokeStyle { width: width * p.k, ink: p.ink, caps: ui.CAP_ROUND } }
+
+fn Pen.line(p: Pen, x0: f32, y0: f32, x1: f32, y1: f32, mut c: ui.canvas.Ctx) { c.line(p.at(x0, y0), p.at(x1, y1), p.style(PEN)) }
+
+fn Pen.arc(p: Pen, x: f32, y: f32, r: f32, from: f32, to: f32, mut c: ui.canvas.Ctx) {
+    let turn: f32 = 0.017453293
+    c.arc(p.at(x, y), r * p.k, from * turn, to * turn, p.style(PEN))
+}
+
+fn Pen.shape(p: Pen, kind: str, n: Vec<f32>, mut c: ui.canvas.Ctx) {
+    if kind == "P" {
+        let i: u64 = 2
+        while i + 1 < n.len() { p.line(n[i - 2], n[i - 1], n[i], n[i + 1], mut c); i += 2 }
+    } else if kind == "W" && n.len() >= 5 {
+        // a width, then points: filled, and edged with a line that thick, which rounds every corner
+        let pen = p.style(n[0])
+        let i: u64 = 5
+        while i + 1 < n.len() {
+            c.tri_solid(p.at(n[1], n[2]), p.at(n[i - 2], n[i - 1]), p.at(n[i], n[i + 1]), p.ink, 0u32)
+            i += 2
+        }
+        let k: u64 = 3
+        while k + 1 < n.len() {
+            c.line(p.at(n[k - 2], n[k - 1]), p.at(n[k], n[k + 1]), pen)
+            k += 2
+        }
+    } else if kind == "F" && n.len() >= 6 {
+        // filled: triangles from the first point to every edge after it
+        let i: u64 = 4
+        while i + 1 < n.len() { c.tri_solid(p.at(n[0], n[1]), p.at(n[i - 2], n[i - 1]), p.at(n[i], n[i + 1]), p.ink, 0u32); i += 2 }
+    } else if kind == "C" {
+        let i: u64 = 2
+        while i + 5 < n.len() {
+            c.cubic_bezier(p.at(n[i - 2], n[i - 1]), p.at(n[i], n[i + 1]), p.at(n[i + 2], n[i + 3]), p.at(n[i + 4], n[i + 5]), p.style(PEN))
+            i += 6
+        }
+    }
+}
+
+/// Draws the icon `name` in a square of `side` points. A name that is not known draws nothing.
+fn draw_icon<Msg>(mut v: ui.View<Msg>, key: str, name: str, side: f32, ink: ui.Color) {
+    let shapes = icon_shapes(name)
+    let pen = Pen { k: side / 24.0, ink: ink }
+    v.canvas(key, ui.Size { w: side, h: side }) { c, _ =>
+        for shape in shapes.split(";") {
+            let kind = ""
+            let numbers: Vec<f32> = []
+            for word in shape.split(" ") {
+                if word.is_empty() { continue }
+                if kind.is_empty() { kind = word.clone() }
+                else { numbers.push((std.num.parse_f64(word) catch { std.Malformed { .. } => 0.0 }).to_f32()) }
+            }
+            pen.shape(kind, numbers, mut c)
+        }
+    }
+}

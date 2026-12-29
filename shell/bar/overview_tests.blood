@@ -1,0 +1,26 @@
+namespace bar
+
+const SCREENS: str = "[{\"id\":0,\"name\":\"DP-1\",\"x\":1000,\"y\":0,\"width\":2000,\"height\":1000,\"scale\":1,\"focused\":true,\"activeWorkspace\":{\"id\":2}},{\"id\":1,\"name\":\"DP-2\",\"x\":0,\"y\":0,\"width\":2000,\"height\":1000,\"transform\":1,\"activeWorkspace\":{\"id\":6}}]"
+
+test "the two bottom corners of each screen" {
+    let s = read_screens(SCREENS)
+    assert s.len() == 2 && s[1].w == 1000.0 && s[1].h == 2000.0
+    assert in_corner(s, "{\"x\":2999,\"y\":999}") == .Some(.Right)
+    assert in_corner(s, "{\"x\":998,\"y\":1999}") == .Some(.Right)
+    assert in_corner(s, "{\"x\":1000,\"y\":999}") == .Some(.Left)
+    assert in_corner(s, "{\"x\":2000,\"y\":999}") == .None
+}
+
+test "a tile for each workspace with windows, and for those in front" {
+    let tiles = read_tiles(read_screens(SCREENS), "[{\"class\":\"foot\",\"at\":[2000,0],\"size\":[1000,1000],\"workspace\":{\"id\":1}},{\"class\":\"gone\",\"at\":[0,0],\"size\":[1,1],\"workspace\":{\"id\":-98}}]")
+    assert tiles.len() == 3
+    assert tiles[0].id == 1 && tiles[0].monitor == "DP-1" && tiles[0].panes[0].x == 0.5 && tiles[0].panes[0].w == 0.5
+    assert tiles[1].id == 2 && tiles[1].here && tiles[1].panes.is_empty()
+    assert tiles[2].monitor == "DP-2"
+}
+
+test "the pictures of the windows are read as they come" {
+    assert read_ppm(std.bytes.of_str("P6\n2 1\n255\nabcdef").view_of()) == .Some((2u64, 1u64, 11u64))
+    assert read_ppm(std.bytes.of_str("P6\n2 2\n255\nabc").view_of()) == .None
+    assert fills_screen("{\"fullscreen\": 2}") && !fills_screen("{}") && !fills_screen("{\"fullscreen\": 1}")
+}

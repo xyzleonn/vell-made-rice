@@ -1,0 +1,177 @@
+/// What the launcher offers besides apps, windows and files: settings, actions and ending an app.
+/// No windows and no processes in here.
+namespace bar
+
+/// `names` are what people may type for it, German and English. `sure` is the question before it is done, if any.
+pub struct Offer { title: str, names: Vec<str>, hint: str, glyph: str, act: Act, sure: str = "" }
+
+/// Offers of one kind that are listed.
+const OFFERS_SHOWN: u64 = 4
+
+fn offer(title: str, words: str, hint: str, glyph: str, move act: Act) -> Offer {
+    let names: Vec<str> = [std.text.lower(title)]
+    for w in words.split(", ") { if !w.is_empty() { names.push(w.clone()) } }
+    Offer { title: title.clone(), names: names, hint: hint.clone(), glyph: glyph.clone(), act: act }
+}
+
+fn asking(move o: Offer, question: str) -> Offer {
+    let out = o
+    out.sure = question.clone()
+    out
+}
+
+/// Things the desktop can do.
+pub fn actions() -> Vec<Offer> {
+    let out: Vec<Offer> = []
+    out.push(offer("Lock", "sperren, bildschirm sperren, lock screen", "", "lock", Act.Leave { what: .Lock }))
+    out.push(offer("Sleep", "schlafen, energie sparen, standby, ruhezustand, suspend", "", "sleep", Act.Leave { what: .Sleep }))
+    out.push(asking(offer("Restart", "neustart, neu starten, neustarten, reboot", "The computer", "rotate-cw", Act.Leave { what: .Restart }), "Really restart?"))
+    out.push(asking(offer("Power off", "ausschalten, herunterfahren, runterfahren, shut down, shutdown", "The computer", "power", Act.Leave { what: .PowerOff }), "Really power off?"))
+    out.push(offer("Night light", "nachtlicht, blaufilter, blue light", "On or off", "moon", Act.Order { ask: .Night }))
+    out.push(offer("Keep awake", "wach bleiben, wach halten, wachhalten, nicht schlafen, caffeine", "On or off", "coffee", Act.Order { ask: .Awake }))
+    out.push(offer("Do not disturb", "nicht stören, ruhe, mitteilungen aus, benachrichtigungen aus, dnd, mute notifications", "On or off", "bell-off", Act.Run { words: ["makoctl", "mode", "-t", "do-not-disturb"] }))
+    out.push(offer("VPN", "threadgate, tunnel", "On or off", "shield", Act.Order { ask: .TunnelToggle }))
+    out.push(offer("Screenshot", "bildschirmfoto, bildschirm foto, screen shot", "", "camera", Act.Order { ask: .Shots }))
+    out.push(offer("Record the screen", "aufnahme, aufnehmen, bildschirm aufnehmen, bildschirmaufnahme, screen recording, recording", "Start or stop", "film", Act.Order { ask: Ask.Record { what: .Screen } }))
+    out.push(offer("Random wallpaper", "zufälliges hintergrundbild, anderes hintergrundbild, neues hintergrundbild, another wallpaper", "", "image", Act.Order { ask: .Surprise }))
+    out.push(offer("Switch sound output", "tonausgabe wechseln, ausgabe wechseln, kopfhörer, lautsprecher, headphones, speakers, output", "", "speaker", Act.Order { ask: .Output }))
+    out.push(offer("Clipboard history", "zwischenablage, verlauf der zwischenablage", "", "clipboard", Act.Order { ask: .Clipboard }))
+    out.push(offer("Task manager", "taskmanager, prozesse, auslastung, processes, cpu, gpu, ram", "", "gauge", Act.Order { ask: .Tasks }))
+    out.push(asking(offer("Restart the shell", "shell neu starten, leiste neu starten, restart bar", "Bar and panels", "rotate-cw", Act.Run { words: ["sh", "-c", "exec \"$$HOME/.config/hypr/scripts/restart-shell\""] }), "Really restart the shell?"))
+    out
+}
+
+/// What people may type for an option besides its title. Empty for one that is not known here.
+pub fn option_words(key: str) -> str {
+    match key {
+        "rounding" => "ecken, runde ecken, abrunden, corners"
+        "gaps" => "abstand, abstände, abstand der fenster, lücken"
+        "border" => "rahmen, fensterrahmen, border"
+        "dimInactive" => "abdunkeln, dimmen, andere fenster abdunkeln"
+        "windowShadow" => "schatten, fensterschatten, window shadow"
+        "opacity" => "deckkraft, transparenz, durchsichtig, glas, glass, transparency"
+        "blur" => "unschärfe, weichzeichnen, weichzeichner"
+        "animations" => "animationen, bewegung"
+        "animSpeed" => "geschwindigkeit der animationen, tempo der animationen"
+        "layout" => "tastaturlayout, tastatursprache, keyboard layout"
+        "repeatDelay" => "tastenwiederholung, verzögerung der tasten, key repeat"
+        "repeatRate" => "wiederholrate, tastenwiederholung, key repeat speed"
+        "sensitivity" => "mausgeschwindigkeit, maus geschwindigkeit, zeigergeschwindigkeit, sensitivity"
+        "flatMouse" => "mausbeschleunigung, maus beschleunigung, beschleunigung, mouse acceleration"
+        "cursorSize" => "zeigergröße, größe des mauszeigers, mauszeiger, mouse pointer"
+        "lockAfter" => "automatisch sperren, sperren nach, auto lock"
+        "screenOffAfter" => "bildschirm aus, monitore aus, screen off"
+        "suspendAfter" => "schlafen nach, automatisch schlafen, auto sleep"
+        "lockAvatar" => "profilbild, avatar"
+        "clock24" => "uhrformat, 24 stunden, uhr"
+        "nightTemp" => "wärme des nachtlichts, nachtlicht wärme, farbtemperatur, night light warmth"
+        "restoreSession" => "sitzung wiederherstellen, letzte sitzung, restore session"
+        "vpnAuto" => "vpn beim anmelden, vpn automatisch, vpn at login"
+        "gameMode" => "spielmodus"
+        "warnDisk" => "festplatte voll, warnung speicherplatz, disk warning"
+        "warnHeat" => "hitze, warnung temperatur, heat warning"
+        _ => ""
+    }
+}
+
+/// Every page of the settings and every option on them.
+pub fn setting_offers() -> Vec<Offer> {
+    let out: Vec<Offer> = []
+    let pages: [(Page, str); 10] = [
+        (.Wallpaper, "hintergrundbild, hintergrund, background")
+        (.Displays, "bildschirme, bildschirm, monitore, monitors, screens")
+        (.Look, "aussehen, darstellung, design, look, theme")
+        (.Input, "tastatur, maus, eingabe, mouse, input")
+        (.Power, "sperren und energie, energie, power settings")
+        (.Apps, "standardprogramme, standard apps, default apps")
+        (.Shortcuts, "tastenkürzel, tastenkombinationen, kürzel, keys, keybindings")
+        (.Sound, "ton, klang, lautstärke, audio, volume")
+        (.Graphics, "grafikkarte, grafik, gpu, nvidia, nvidia settings, lact")
+        (.System, "systemeinstellungen, system settings")
+    ]
+    for (page, words) in pages { out.push(offer(page_name(page), words, "Settings", page_icon(page), Act.Order { ask: Ask.Settings { page: page } })) }
+    for o in options() {
+        out.push(offer(o.title, option_words(o.key), "${page_name(o.page)} · ${o.section}", page_icon(o.page), Act.Order { ask: Ask.Settings { page: o.page } }))
+    }
+    // those that depend on the machine
+    let more: [(Page, str, str); 9] = [
+        (.Displays, "Scale", "skalierung, größe der anzeige")
+        (.Displays, "Resolution", "auflösung")
+        (.Displays, "Refresh rate", "bildwiederholrate, hertz, hz")
+        (.Displays, "Main monitor", "hauptmonitor, hauptbildschirm, primary monitor")
+        (.Graphics, "Power limit", "leistungsgrenze, leistungslimit, stromverbrauch, watt")
+        (.Graphics, "Fan", "lüfter, lüftersteuerung, fans, kühlung")
+        (.Apps, "Default terminal", "standard terminal")
+        (.Apps, "Default browser", "standard browser")
+        (.Apps, "Default file manager", "standard dateimanager")
+    ]
+    for (page, title, words) in more { out.push(offer(title, words, page_name(page), page_icon(page), Act.Order { ask: Ask.Settings { page: page } })) }
+    out
+}
+
+/// How well one of the names fits: like `rate`, but two letters only count at its start.
+fn rate_offer(o: Offer, q: str) -> u64 {
+    let best = NO_FIT
+    let letters: u64 = 0
+    for _ in q.chars() { letters += 1 }
+    if letters < 2 { return NO_FIT }
+    for n in o.names {
+        let r = rate(n, "", q)
+        if r >= 2 && letters < 3 { continue }
+        best = std.num.min(best, r)
+    }
+    best
+}
+
+/// The best few for a search, and how well the first one fits next to apps: these win unless a name starts with the search.
+pub fn fit_offers(all: Vec<Offer>, q: str) -> (Vec<Offer>, u64) {
+    let found: Vec<Found> = []
+    for i in 0..all.len() {
+        let r = rate_offer(all[i], q)
+        if r < NO_FIT { found.push(Found { at: i, rate: r }) }
+    }
+    std.sort.sort_by_key(mut found) { f => (f.rate, f.at) }
+    let out: Vec<Offer> = []
+    for f in found { if out.len() < OFFERS_SHOWN { out.push(all[f.at].clone()) } }
+    let first = if found.is_empty() { NO_FIT } else if found[0].rate < 2 { found[0].rate } else { NO_FIT - 1 }
+    (out, first)
+}
+
+/// What to end, if the search says so: at once or not, and the name.
+pub fn end_words(q: str) -> Option<(bool, str)> {
+    for w in ["kill ", "force quit "] {
+        if q.starts_with(w) { let name = q[w.len()..q.len()].trim().clone(); return if name.is_empty() { .None } else { .Some((true, name)) } }
+    }
+    for w in ["quit ", "close ", "beende ", "beenden ", "schließe ", "schließen ", "schliesse ", "schliessen "] {
+        if q.starts_with(w) { let name = q[w.len()..q.len()].trim().clone(); return if name.is_empty() { .None } else { .Some((false, name)) } }
+    }
+    .None
+}
+
+/// The rows for ending the running apps that fit. None of them is a part of the desktop.
+fn end_rows(running: Vec<Crowd>, name: str, force: bool) -> Vec<Row> {
+    let found: Vec<Found> = []
+    for i in 0..running.len() {
+        if running[i].kept { continue }
+        let r = rate(running[i].name, "", name)
+        if r < NO_FIT { found.push(Found { at: i, rate: r }) }
+    }
+    std.sort.sort_by_key(mut found) { f => (f.rate, if running[f.at].windows.is_empty() { 1u64 } else { 0u64 }, f.at) }
+    let out: Vec<Row> = []
+    for f in found {
+        if out.len() == OFFERS_SHOWN { break }
+        let c = running[f.at].clone()
+        let n = c.windows.len()
+        let verb = if force { "Force quit" } else { "Quit" }
+        out.push(Row {
+            section: verb, title: "$verb ${c.name}", hint: if n == 0 { "No window" } else if n == 1 { "1 window" } else { "$n windows" }
+            icon: c.icon.clone(), glyph: "app-window", act: Act.End { key: c.key.clone(), name: c.name.clone(), force: force }
+            sure: if force { "Really force quit ${c.name}?" } else { "" }
+        })
+    }
+    out
+}
+
+fn offer_row(section: str, o: Offer) -> Row {
+    Row { section: section.clone(), title: o.title.clone(), hint: o.hint.clone(), icon: "", glyph: o.glyph.clone(), act: o.act.clone(), sure: o.sure.clone() }
+}

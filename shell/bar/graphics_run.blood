@@ -1,0 +1,58 @@
+/// `rice-shell card`: asks the LACT service for the state of the graphics card, or changes it.
+namespace bar
+
+const LACT_PATIENCE: u64 = 1_500_000_000
+
+/// One order and its answer, a line of JSON each.
+fn ask_lact(order: str) -> Option<str> needs { std.sys.Env, std.sys.Unix, std.sys.Net, std.sys.Clock } {
+    let path = std.sys.Env.var("RICE_LACT") ?? "/run/lactd.sock"
+    let fd = std.sys.Unix.connect(path) catch { std.sys.IoError { .. } => return .None }
+    defer { std.sys.Net.close_quiet(move fd) }
+    std.sys.Net.send(fd, std.bytes.of_str("$order\n").view_of()) catch { std.sys.IoError { .. } => return .None }
+    std.sys.Net.set_nonblocking(fd, true) catch { std.sys.IoError { .. } => return .None }
+    let into = std.bytes.Bytes.new()
+    let began = std.sys.Clock.now()
+    loop {
+        let n = std.sys.Net.recv(fd, mut into) catch {
+            std.sys.IoError { kind, .. } => {
+                if !(kind is .WouldBlock) || std.sys.Clock.now() - began > LACT_PATIENCE { return .None }
+                std.sys.Clock.sleep(std.time.millis(2))
+                continue
+            }
+        }
+        let lines = take_lines(mut into)
+        if !lines.is_empty() { return .Some(lines[0].clone()) }
+        if n == 0 || into.len() > 1_000_000 { return .None }
+    }
+    .None
+}
+
+fn lact_order(command: str, id: str) -> str { "{\"command\":\"$command\",\"args\":{\"id\":${std.json.encode(id.clone())}}}" }
+
+fn went_well(answer: Option<str>) -> bool { if answer is .Some(a) { key_of(a, "status") == "\"ok\"" } else { false } }
+
+fn print_card() -> u8 needs { std.sys.Host } {
+    let .Some((id, name)) = pick_card(ask_lact("{\"command\":\"list_devices\"}") ?? "") else { return 1 }
+    let .Some(stats) = ask_lact(lact_order("device_stats", id)) else { return 1 }
+    let driver = small("/sys/module/nvidia/version").trim().clone()
+    std.sys.Stdio.write_out("${plain_cell(name)}\n$driver\n$stats\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}
+
+/// Changes one thing and keeps it at once: LACT takes back what nobody confirms, which is for
+/// overclocking. A limit within the card's own bounds and a faster fan cannot crash it.
+fn set_card(what: str, to: str) -> u8 needs { std.sys.Host } {
+    let .Some((id, _)) = pick_card(ask_lact("{\"command\":\"list_devices\"}") ?? "") else { return 1 }
+    if what == "power" && to != "default" {
+        let .Some(c) = read_card("x\nx\n${ask_lact(lact_order("device_stats", id)) ?? ""}") else { return 1 }
+        let watts = whole_big(to)
+        if watts < c.cap_min || watts > c.cap_max || watts == 0 { std.sys.Stdio.eprintln("rice-shell: the card takes ${c.cap_min} to ${c.cap_max} W"); return 2 }
+    }
+    let .Some(had) = ask_lact(lact_order("get_gpu_config", id)) else { return 1 }
+    if !went_well(.Some(had.clone())) { return 1 }
+    let .Some(config) = changed_config(had, what, to) else { return 2 }
+    if !went_well(ask_lact("{\"command\":\"set_gpu_config\",\"args\":{\"id\":${std.json.encode(id.clone())},\"config\":$config}}")) { return 1 }
+    if !went_well(ask_lact("{\"command\":\"confirm_pending_config\",\"args\":{\"command\":\"confirm\"}}")) { return 1 }
+    std.sys.Stdio.write_out("ok\n") catch { std.sys.IoError { .. } => return 1 }
+    0
+}

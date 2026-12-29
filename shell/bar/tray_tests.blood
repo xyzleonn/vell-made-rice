@@ -1,0 +1,236 @@
+namespace bar
+
+fn put_variant(mut w: Wire, name: str, shape: str, value: str) {
+    w.pad(8)
+    w.text(name)
+    w.signature(shape)
+    if shape == "s" || shape == "o" { w.text(value) } else { w.u32(whole_big(value).to_u32()) }
+}
+
+/// An array whose length is known once it is written. The entries begin at a multiple of 8.
+fn put_list(mut w: Wire, inside: Wire) {
+    w.u32(inside.out.len().to_u32())
+    w.pad(8)
+    w.out.push_bytes(inside.out.view_of())
+}
+
+fn body_of(shape: str, w: Wire) -> Letter { Letter { kind: DBUS_REPLY, serial: 9, answers: 3, shape: shape.clone(), body: w.out.view_of().to_vec() } }
+
+fn blank_item() -> TrayItem { TrayItem { key: 1, bus: ":1.7", owner: ":1.7", path: "/StatusNotifierItem" } }
+
+test "types end where they end" {
+    assert(type_end("a(iiay)s", 0) == .Some(7))
+    assert(type_end("a(iiay)s", 7) == .Some(8))
+    assert(type_end("a{sa{sv}}", 0) == .Some(9))
+    assert(type_end("a", 0) is .None)
+    assert(type_end("(i", 0) is .None)
+}
+
+test "values of any type are passed over, broken ones refused" {
+    let w = Wire.new()
+    w.text("x")
+    w.u32(8u32)
+    w.pad(8)
+    w.u32(1u32)
+    w.u32(2u32)
+    w.text("after")
+    let r = Reader { from: w.out.view_of().to_vec(), at: 0 }
+    assert(r.skip("sa(ii)", 0))
+    assert(r.text() == .Some("after"))
+    let long = Wire.new()
+    long.u32(4000000000u32)
+    let b = Reader { from: long.out.view_of().to_vec(), at: 0 }
+    assert(!b.skip("ay", 0))
+    let c = Reader { from: long.out.view_of().to_vec(), at: 0 }
+    assert(!c.skip("s", 0))
+}
+
+test "who registers what" {
+    assert(item_place("/org/ayatana/NotificationItem/x", ":1.7") == .Some((":1.7", "/org/ayatana/NotificationItem/x")))
+    assert(item_place("org.kde.StatusNotifierItem-12-1", ":1.7") == .Some(("org.kde.StatusNotifierItem-12-1", "/StatusNotifierItem")))
+    assert(item_place(":1.9/Item", ":1.7") == .Some((":1.9", "/Item")))
+    // the bus would hang up on these
+    for bad in ["", "/a//b", "/a/", "/a b", "nodot", "a..b", "org.x/ä", "org.x\n"] { assert(item_place(bad, ":1.7") is .None) }
+}
+
+test "an item tells about itself" {
+    let d = Wire.new()
+    put_variant(mut d, "Id", "s", "app")
+    put_variant(mut d, "Title", "s", "")
+    put_variant(mut d, "Status", "s", "Active")
+    put_variant(mut d, "IconName", "s", "mail")
+    put_variant(mut d, "Menu", "o", "/MenuBar")
+    put_variant(mut d, "ItemIsMenu", "b", "1")
+    put_variant(mut d, "WindowId", "i", "5")
+    let w = Wire.new()
+    put_list(mut w, d)
+    let t = blank_item()
+    assert(t.take(body_of("a{sv}", w)))
+    assert(t.known && t.redraw && t.only_menu)
+    assert(t.title == "app" && t.menu == "/MenuBar" && t.shown_icon() == "mail")
+    // the same again is no new picture
+    t.redraw = false
+    assert(t.take(body_of("a{sv}", w)) && !t.redraw)
+    // cut off: it stays as it was
+    let whole = w.out.view_of().to_vec()
+    let cut = Letter { kind: DBUS_REPLY, shape: "a{sv}", body: whole[0..whole.len() - 9].to_vec() }
+    assert(!t.take(cut) && t.title == "app")
+    assert(!t.take(body_of("s", w)))
+}
+
+/// `a(iiay)` with squares of one color, alpha first.
+fn squares(sides: Vec<u64>) -> Vec<u8> {
+    let inside = Wire.new()
+    for side in sides {
+        inside.pad(8)
+        inside.u32(side.to_u32())
+        inside.u32(side.to_u32())
+        inside.u32((side * side * 4).to_u32())
+        for _ in 0..side * side { for b in [255u8, side.to_u8(), 0u8, 0u8] { inside.out.push_byte(b) } }
+    }
+    let w = Wire.new()
+    put_list(mut w, inside)
+    w.out.view_of().to_vec()
+}
+
+test "the picture that fits best is taken" {
+    let r = Reader { from: squares([16, 48, 100]), at: 0 }
+    let .Some(p) = r.pictures() else { assert(false); return }
+    assert(p.len() == ICON_BYTES && p[0] == 48u8 && p[3] == 255u8)
+    let small_one = Reader { from: squares([16, 22]), at: 0 }
+    assert((small_one.pictures() ?? [])[0] == 22u8)
+    let none = Reader { from: squares([]), at: 0 }
+    assert(none.pictures() == .Some([]))
+    let lie = squares([16])
+    lie[8] = 200u8       // says it is wider than its bytes
+    let l = Reader { from: lie, at: 0 }
+    assert(l.pictures() == .Some([]))
+}
+
+test "attention and passive" {
+    let t = blank_item()
+    t.icon = "mail"
+    t.alarm_icon = "mail-new"
+    assert(tray_signs([t.clone()]).is_empty())       // it has said nothing yet
+    t.known = true
+    assert(tray_signs([t.clone()]).len() == 1 && t.shown_icon() == "mail")
+    t.status = "NeedsAttention"
+    assert(t.shown_icon() == "mail-new")
+    t.status = "Passive"
+    assert(tray_signs([t.clone()]).is_empty())
+}
+
+test "icons become light, gray and as large as the others" {
+    // a dark red square in one corner
+    let p: Vec<u8> = Vec.filled(ICON_BYTES, 0u8)
+    for y in 0..32u64 { for x in 0..32u64 { let at = (y * ICON_SIDE + x) * 4; p[at] = 90u8; p[at + 3] = 255u8 } }
+    let out = sign_pixels(p, 18)
+    assert(out.len() == 18 * 18 * 4)
+    for at in [0u64, 17, 9 * 18 + 9, 17 * 18 + 17] {
+        assert(out[at * 4] > 180u8 && out[at * 4] == out[at * 4 + 1] && out[at * 4 + 1] == out[at * 4 + 2])
+        assert(out[at * 4 + 3] == 255u8)
+    }
+    assert(sign_pixels([], 18).len() == 18 * 18 * 4)
+}
+
+fn put_node(mut w: Wire, id: u32, label: str, more: Vec<(str, str, str)>, inside: Vec<Wire>) {
+    w.pad(8)
+    w.u32(id)
+    let d = Wire.new()
+    if !label.is_empty() { put_variant(mut d, "label", "s", label) }
+    for (name, shape, value) in more { put_variant(mut d, name, shape, value) }
+    put_list(mut w, d)
+    // each child is a variant; inside it everything begins at a multiple of 8 again
+    let list = Wire.new()
+    let start = w.out.len() + 4
+    for c in inside {
+        list.signature("(ia{sv}av)")
+        while (start + list.out.len()) % 8 != 0 { list.out.push_byte(0u8) }
+        list.out.push_bytes(c.out.view_of())
+    }
+    w.pad(4)
+    w.u32(list.out.len().to_u32())
+    w.out.push_bytes(list.out.view_of())
+}
+
+fn node(id: u32, label: str, more: Vec<(str, str, str)>, inside: Vec<Wire>) -> Wire {
+    let w = Wire.new()
+    put_node(mut w, id, label, more, inside)
+    w
+}
+
+fn some_menu() -> Vec<MenuRow> {
+    let w = Wire.new()
+    w.u32(1u32)
+    put_node(mut w, 0u32, "", [], [
+        node(1u32, "_Open", [], []),
+        node(2u32, "", [("type", "s", "separator")], []),
+        node(3u32, "Gone", [("visible", "b", "0")], []),
+        node(4u32, "", [("type", "s", "separator")], []),
+        node(5u32, "Status", [("children-display", "s", "submenu")], [node(6u32, "Away", [("toggle-type", "s", "radio"), ("toggle-state", "i", "1")], [])]),
+        node(7u32, "Grayed", [("enabled", "b", "0")], []),
+        node(8u32, "", [("type", "s", "separator")], [])
+    ])
+    read_menu(body_of("u(ia{sv}av)", w)) ?? []
+}
+
+test "a menu with a submenu is read" {
+    let all = some_menu()
+    assert(all.len() == 8)
+    let top = rows_under(all, 0u32)
+    // one line of two, none at the end, nothing hidden
+    assert(top.len() == 4)
+    assert(top[0].label == "Open" && top[1].line && top[2].sub && !top[3].live)
+    let deep = rows_under(all, 5u32)
+    assert(deep.len() == 1 && deep[0].label == "Away" && deep[0].picks && deep[0].on)
+    assert(read_menu(Letter { kind: DBUS_REPLY, shape: "u(ia{sv}av)", body: [1u8, 0u8] }) is .None)
+}
+
+test "labels lose their underlines" {
+    assert(menu_label("_Quit") == "Quit")
+    assert(menu_label("a__b") == "a_b")
+    assert(menu_label("Öffnen") == "Öffnen")
+}
+
+test "the menu by keys and clicks" {
+    let m = TrayMenu { look: Look.night(), at: 0.0, item: 1, rows: some_menu() }
+    m.press(.Down)
+    assert(m.here == .Some(1u32))
+    m.press(.Down)
+    m.press(.Down)        // the grayed one is passed over
+    assert(m.here == .Some(1u32))
+    m.press(.Up)
+    m.press(.Enter)
+    assert(m.level() == 5u32 && m.opened == .Some(5u32) && !m.closing)
+    m.press(.Back)
+    assert(m.level() == 0u32 && m.here == .Some(5u32))
+    m.press(MenuTap.Row { id: 7u32 })       // grayed
+    assert(m.clicked is .None && !m.closing)
+    m.press(MenuTap.Row { id: 5u32 })
+    m.press(MenuTap.Row { id: 6u32 })
+    assert(m.clicked == .Some(6u32) && m.closing)
+    m.renew([])       // the submenu is gone
+    assert(m.level() == 0u32)
+}
+
+test "the address of the session bus" {
+    assert(bus_socket("unix:path=/run/user/1000/bus") == .Some("/run/user/1000/bus"))
+    assert(bus_socket("tcp:host=x;unix:guid=1,path=/a/b") == .Some("/a/b"))
+    assert(bus_socket("unix:abstract=/tmp/x") is .None)
+    assert(bus_socket("") is .None)
+}
+
+test "the tray answers what others ask about it" {
+    let t = blank_item()
+    let w = Wire.new()
+    w.text(WATCHER)
+    w.text("RegisteredStatusNotifierItems")
+    let ask = Letter { kind: DBUS_CALL, serial: 4, path: WATCHER_PATH, interface: "org.freedesktop.DBus.Properties", member: "Get", sender: ":1.3", shape: "ss", body: w.out.into_vec() }
+    let l = watcher_answer(ask, 5, [t])
+    assert(l.shape == "v" && l.to == ":1.3" && l.answers == 4u32)
+    let r = Reader { from: l.body.clone(), at: 0 }
+    assert(r.signature() == .Some("as"))
+    let .Some(end) = r.array(4) else { assert(false); return }
+    assert(r.text() == .Some(":1.7/StatusNotifierItem") && r.at == end)
+    assert(watcher_answer(Letter { kind: DBUS_CALL, member: "Nonsense" }, 5, []).kind == DBUS_ERROR)
+}
