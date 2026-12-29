@@ -1,0 +1,4 @@
+*.blood text eol=lf
+shell/vendor/** linguist-vendored
+assets/*.svg linguist-generated=true
+.github/assets/** linguist-vendored

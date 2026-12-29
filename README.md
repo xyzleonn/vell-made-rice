@@ -16,6 +16,10 @@
   <a href="#tests">Tests</a>
 </p>
 
+<p align="center">
+  <img src="assets/languages.svg" width="100%" alt="True source-code breakdown: Blood 69.7%, Python 23.2%, Shell 3.2%, Lua 2.4%, QML 0.9%, CSS 0.6%">
+</p>
+
 ---
 
 ## Highlights

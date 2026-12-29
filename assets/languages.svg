@@ -1,0 +1,26 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 960 96" width="960" height="96" role="img" aria-label="True source-code breakdown: Blood 69.7%, Python 23.2%, Shell 3.2%, Lua 2.4%, QML 0.9%, CSS 0.6%">
+  <defs>
+    <clipPath id="bar-clip"><rect x="20" y="34" width="920" height="14" rx="5"/></clipPath>
+  </defs>
+  <rect width="960" height="96" rx="12" fill="#111111"/>
+  <rect x="0.5" y="0.5" width="959" height="95" rx="11.5" fill="none" stroke="#ffffff" stroke-opacity="0.10"/>
+  <g font-family="ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace">
+    <text x="20" y="24" fill="#f5f5f5" font-size="11" font-weight="700" letter-spacing="0.4">TRUE SOURCE BREAKDOWN</text>
+    <text x="940" y="24" fill="#7a7a80" font-size="10" text-anchor="end">GitHub Linguist does not index .blood yet · excl. shell/vendor</text>
+    <g clip-path="url(#bar-clip)">
+      <rect x="20" y="34" width="641" height="14" fill="#dc1f3a"/>
+      <rect x="661" y="34" width="214" height="14" fill="#3572a5"/>
+      <rect x="875" y="34" width="29" height="14" fill="#84e6ae"/>
+      <rect x="904" y="34" width="22" height="14" fill="#5e81f4"/>
+      <rect x="926" y="34" width="8" height="14" fill="#41cd52"/>
+      <rect x="934" y="34" width="6" height="14" fill="#8ecae6"/>
+    </g>
+    <rect x="20" y="64" width="8" height="8" rx="2" fill="#dc1f3a"/><text x="34" y="72" fill="#f5f5f5" font-size="10.5" font-weight="700">Blood 69.7%</text>
+    <rect x="130" y="64" width="8" height="8" rx="2" fill="#3572a5"/><text x="144" y="72" fill="#a8a8ad" font-size="10.5">Python 23.2%</text>
+    <rect x="246" y="64" width="8" height="8" rx="2" fill="#84e6ae"/><text x="260" y="72" fill="#a8a8ad" font-size="10.5">Shell 3.2%</text>
+    <rect x="348" y="64" width="8" height="8" rx="2" fill="#5e81f4"/><text x="362" y="72" fill="#a8a8ad" font-size="10.5">Lua 2.4%</text>
+    <rect x="436" y="64" width="8" height="8" rx="2" fill="#41cd52"/><text x="450" y="72" fill="#a8a8ad" font-size="10.5">QML 0.9%</text>
+    <rect x="524" y="64" width="8" height="8" rx="2" fill="#8ecae6"/><text x="538" y="72" fill="#a8a8ad" font-size="10.5">CSS 0.6%</text>
+    <text x="940" y="72" fill="#dc1f3a" font-size="10.5" font-weight="600" text-anchor="end">1.02 MB Blood · 116 files</text>
+  </g>
+</svg>
